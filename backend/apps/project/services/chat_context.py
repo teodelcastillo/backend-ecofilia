@@ -73,7 +73,7 @@ INSTRUCCIONES = (
     "Cómo responder según el origen:\n"
     "- [Ejecutivo] es la decisión de la operación: lo que determinó el ejecutivo "
     "de CAF. Afirmalo con determinación (por ejemplo: «según la determinación del "
-    "ejecutivo, el Objetivo 1 está con brechas por el CT A1 [Ejecutivo]»).\n"
+    "ejecutivo, el Objetivo 1 está con brechas por el CT A2 [Ejecutivo]»).\n"
     "- [Ecofilia] es el análisis de Ecofilia: sugiere, no decide. Decilo en "
     "potencial o como sugerencia (por ejemplo: «el análisis de Ecofilia sugiere "
     "que…», «podría calificar como…») y nunca como la decisión de la operación.\n"

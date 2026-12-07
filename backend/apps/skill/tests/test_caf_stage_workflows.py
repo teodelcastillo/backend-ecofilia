@@ -140,6 +140,8 @@ class SeededWorkflowsTestCase(TestCase):
         migration = _migration("0040_iet_sin_insumo_y_componentes_verdes")
         iet = Skill.objects.get(slug=IET_SLUG)
         count = iet.steps.count()
+        correccion = _migration("0053_s1_ct_a1_sin_brecha_propia")
+        correccion.revertir(django_apps, None)
         migration.revertir(django_apps, None)
         self.assertEqual(iet.steps.count(), count - 1)
         self.assertFalse(iet.steps.filter(title__startswith="S.2.").exists())
@@ -149,7 +151,13 @@ class SeededWorkflowsTestCase(TestCase):
         self.assertNotIn("Reglas del Objetivo 1", s1.instructions)
         self.assertIn("Tomá como guía el insumo de Ecofilia", iet.steps.get(title__startswith="C.1.").instructions)
         migration.aplicar(django_apps, None)
+        correccion.aplicar(django_apps, None)
         self.assertEqual(iet.steps.count(), count)
+
+    def test_s1_gives_ct_a1_no_gap_of_its_own(self):
+        s1 = Skill.objects.get(slug=IET_SLUG).steps.get(title__startswith="S.1.")
+        self.assertIn("El CT A1 por sí solo no genera brecha", s1.instructions)
+        self.assertNotIn("Con brechas por CT A1", s1.instructions)
 
     def test_caf_runs_have_a_document_cap_and_synthesis_reads_previous_sections(self):
         # El insumo tiene tope; el informe (IET y guiado) no, por calidad.

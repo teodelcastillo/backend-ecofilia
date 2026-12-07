@@ -587,7 +587,7 @@
     "ct_a2": "Suficientes",
     "ct_a3": "Consistencia"
    },
-   "valor": "Con brechas por CT A1",
+   "valor": "Alineada",
    "no_aplican": []
   },
   {
@@ -695,7 +695,7 @@
     "ct_a2": "No aplica",
     "ct_a3": "Consistencia"
    },
-   "valor": "Con brechas por CT A1",
+   "valor": null,
    "no_aplican": []
   },
   {
@@ -731,7 +731,7 @@
     "ct_a2": "",
     "ct_a3": "Consistencia"
    },
-   "valor": "Con brechas por CT A1",
+   "valor": null,
    "no_aplican": []
   },
   {
@@ -767,7 +767,7 @@
     "ct_a2": "Suficientes",
     "ct_a3": "Consistencia"
    },
-   "valor": "Con brechas por CT A1",
+   "valor": "Alineada",
    "no_aplican": []
   },
   {
@@ -875,7 +875,7 @@
     "ct_a2": "No aplica",
     "ct_a3": "Consistencia"
    },
-   "valor": "Con brechas por CT A1",
+   "valor": null,
    "no_aplican": []
   },
   {
@@ -911,7 +911,7 @@
     "ct_a2": "",
     "ct_a3": "Consistencia"
    },
-   "valor": "Con brechas por CT A1",
+   "valor": null,
    "no_aplican": []
   },
   {

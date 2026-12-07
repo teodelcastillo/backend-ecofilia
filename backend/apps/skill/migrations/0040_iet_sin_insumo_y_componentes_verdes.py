@@ -197,7 +197,9 @@ def _s1_enriquecer(step) -> None:
         linea_nueva = f"- {ct}: Consistencia / Potencialmente inconsistente / Inconsistente\n"
         if linea_vieja in text:
             text = text.replace(linea_vieja, linea_nueva)
-    if REGLAS_OBJETIVO_1.strip() not in text:
+    # Por el encabezado: las reglas se corrigen después (``0053``) y volver a
+    # sembrar no tiene que agregar la versión vieja al lado.
+    if REGLAS_OBJETIVO_1.strip().split("\n")[0] not in text:
         text = text + REGLAS_OBJETIVO_1
     if REGLAS_OBJETIVO_2.strip() not in text:
         text = text + REGLAS_OBJETIVO_2

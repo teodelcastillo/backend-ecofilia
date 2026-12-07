@@ -58,7 +58,6 @@ A3_POTENCIALMENTE_INCONSISTENTE = "Potencialmente inconsistente"
 A3_INCONSISTENTE = "Inconsistente"
 
 OBJETIVO_1_ALINEADA = "Alineada"
-OBJETIVO_1_BRECHAS_A1 = "Con brechas por CT A1"
 OBJETIVO_1_BRECHAS_A2 = "Con brechas por CT A2"
 OBJETIVO_1_BRECHAS_A3 = "Con brechas por CT A3"
 OBJETIVO_1_NO_ALINEADA = "No alineada"
@@ -139,7 +138,7 @@ def determinar_objetivo_1(ct_a1, ct_a2, ct_a3) -> tuple[str | None, str]:
     """La determinación del Objetivo 1 que sale de los CT, y por qué.
 
     Precedencia: CT A3 Inconsistente > CT A3 Potencialmente inconsistente >
-    CT A2 > CT A1 > Alineada. El análisis siempre termina en CT A3: sin CT A3
+    CT A2 > Alineada. El análisis siempre termina en CT A3: sin CT A3
     no hay determinación (``(None, motivo)``). Con CT A1 bajo o sin AR
     aplicable, CT A2 se da por «No aplica», diga lo que diga.
     """
@@ -154,19 +153,15 @@ def determinar_objetivo_1(ct_a1, ct_a2, ct_a3) -> tuple[str | None, str]:
         return None, f"CT A3 «{a3}» no permite determinar el Objetivo 1."
     if ct_a2_no_aplica(a1):
         return OBJETIVO_1_ALINEADA, f"CT A1 «{a1}»: no hacen falta medidas (CT A2 no aplica) y hay consistencia en CT A3."
-    if a1 in A1_CON_RIESGO:
-        if a2 in A2_CON_BRECHA:
-            return OBJETIVO_1_BRECHAS_A2, f"CT A1 «{a1}» con medidas «{a2}»."
-        if a2 == A2_SUFICIENTES:
-            return OBJETIVO_1_ALINEADA, f"CT A1 «{a1}» con medidas suficientes y consistencia en CT A3."
-        return None, "Falta el CT A2: con riesgo medio o alto hay que evaluar las medidas."
-    if a1 in A1_SIN_ANALISIS:
-        if a2 in A2_CON_BRECHA:
-            return OBJETIVO_1_BRECHAS_A2, f"CT A1 «{a1}» y medidas «{a2}»."
-        return OBJETIVO_1_BRECHAS_A1, f"CT A1 «{a1}»: el riesgo climático no está evaluado."
     if not a1:
         return None, "Falta el CT A1."
-    return None, f"CT A1 «{a1}» no permite determinar el Objetivo 1."
+    # El CT A1 nunca determina el objetivo: fuera de ese salto, sea cual sea
+    # (riesgo medio o alto, indeterminado, sin AR u otro), deciden A2 y A3.
+    if a2 in A2_CON_BRECHA:
+        return OBJETIVO_1_BRECHAS_A2, f"CT A1 «{a1}» con medidas «{a2}»."
+    if a2 == A2_SUFICIENTES:
+        return OBJETIVO_1_ALINEADA, f"CT A1 «{a1}» con medidas suficientes y consistencia en CT A3."
+    return None, f"Falta el CT A2: con el CT A1 «{a1}» hay que evaluar las medidas."
 
 _METADATA_KEYS = {"actualizado_en", "actualizado_por"}
 

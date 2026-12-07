@@ -35,9 +35,10 @@ class DeterminarObjetivo1TestCase(SimpleTestCase):
         (("Riesgo alto", "Suficientes", "Consistencia"), "Alineada"),
         (("Riesgo medio", "No suficientes", "Consistencia"), "Con brechas por CT A2"),
         (("Riesgo alto", "Información insuficiente", "Consistencia"), "Con brechas por CT A2"),
-        # Sin análisis de riesgos: brecha por CT A1.
-        (("Indeterminado", "Suficientes", "Consistencia"), "Con brechas por CT A1"),
-        (("Sin análisis de riesgos (AR)", "", "Consistencia"), "Con brechas por CT A1"),
+        # Indeterminado / sin AR: el CT A1 no genera brecha, deciden A2 y A3.
+        (("Indeterminado", "Suficientes", "Consistencia"), "Alineada"),
+        (("Sin análisis de riesgos (AR)", "Suficientes", "Consistencia"), "Alineada"),
+        (("Sin análisis de riesgos (AR)", "No suficientes", "Consistencia"), "Con brechas por CT A2"),
         # CT A3 manda sobre todo lo demás.
         (("Riesgo bajo", "", "Potencialmente inconsistente"), "Con brechas por CT A3"),
         (("Riesgo medio", "No suficientes", "Potencialmente inconsistente"), "Con brechas por CT A3"),
@@ -51,12 +52,11 @@ class DeterminarObjetivo1TestCase(SimpleTestCase):
             self.assertEqual(valor, esperado, entrada)
             self.assertTrue(motivo, entrada)
 
-    def test_precedence_a2_over_a1(self):
-        # Sin AR pero con medidas insuficientes: la brecha que se nombra es la de A2.
-        self.assertEqual(
-            determinar_objetivo_1("Indeterminado", "No suficientes", "Consistencia")[0],
-            "Con brechas por CT A2",
-        )
+    def test_unassessed_risk_without_measures_is_pending(self):
+        for a1 in ("Indeterminado", "Sin análisis de riesgos (AR)"):
+            valor, motivo = determinar_objetivo_1(a1, "", "Consistencia")
+            self.assertIsNone(valor)
+            self.assertIn("CT A2", motivo)
 
     def test_without_ct_a3_there_is_no_determination(self):
         for a1, a2 in (("Riesgo bajo", ""), ("Riesgo medio", "Suficientes"), ("", "")):
@@ -71,7 +71,13 @@ class DeterminarObjetivo1TestCase(SimpleTestCase):
 
     def test_unknown_values_do_not_determine(self):
         self.assertIsNone(determinar_objetivo_1("Riesgo medio", "Suficientes", "Otra cosa")[0])
-        self.assertIsNone(determinar_objetivo_1("Otra cosa", "Suficientes", "Consistencia")[0])
+
+    def test_ct_a1_never_determines_the_objective(self):
+        # Un CT A1 escrito en «Otro» también sigue por las medidas.
+        self.assertEqual(determinar_objetivo_1("Otra cosa", "Suficientes", "Consistencia")[0], "Alineada")
+        self.assertEqual(
+            determinar_objetivo_1("Otra cosa", "No suficientes", "Consistencia")[0], "Con brechas por CT A2"
+        )
 
 
 class DeterminarObjetivo2TestCase(SimpleTestCase):
