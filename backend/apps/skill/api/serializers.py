@@ -29,6 +29,7 @@ from apps.skill.models import (
     StepReasoningEffort,
     SkillType,
 )
+from apps.skill.result_card import follow_renamed_steps
 from apps.skill.table_schema import (
     TableSchemaError,
     normalize_table_schema,
@@ -258,6 +259,8 @@ class SkillSerializer(serializers.ModelSerializer):
     default_organization_slugs = serializers.SerializerMethodField()
     steps = SkillStepSerializer(many=True, read_only=True)
     parameters = SkillParameterSerializer(many=True, read_only=True)
+    # La ficha entera viaja por su endpoint (``result-card``).
+    has_result_card = serializers.SerializerMethodField()
 
     class Meta:
         model = Skill
@@ -277,7 +280,7 @@ class SkillSerializer(serializers.ModelSerializer):
             "research_phase_enabled", "research_queries",
             "parameters",
             "is_template", "is_default_enabled",
-            "scope", "organization_slug",
+            "scope", "organization_slug", "has_result_card",
             "owner", "owner_email", "steps",
             "created_at", "updated_at",
         )
@@ -286,6 +289,9 @@ class SkillSerializer(serializers.ModelSerializer):
             "scope", "organization_slug",
             "owner", "owner_email", "created_at", "updated_at",
         )
+
+    def get_has_result_card(self, obj) -> bool:
+        return bool(obj.result_card)
 
     def get_organization_slugs(self, obj) -> list[str]:
         if not _is_superadmin(self):
@@ -804,6 +810,13 @@ class SkillWriteSerializer(serializers.ModelSerializer):
         availability = self._pop_availability(validated_data)
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
+        if steps_data is not None and instance.result_card:
+            # La ficha nombra los pasos por título: si uno cambió, lo sigue.
+            instance.result_card = follow_renamed_steps(
+                instance.result_card,
+                list(instance.steps.values_list("position", "title")),
+                [(step["position"], step["title"]) for step in steps_data],
+            )
         instance.save()
         if steps_data is not None:
             instance.steps.all().delete()
@@ -831,6 +844,13 @@ class SkillExecutionSerializer(serializers.ModelSerializer):
     # Para que el frente sepa si ofrecer reanudar, repetir o avanzar a quien
     # no es superadmin, sin pedir la definición del asistente.
     skill_members_can_run = serializers.BooleanField(source="skill.members_can_run", read_only=True)
+    # La ficha vigente del asistente, no la que tenía al correr: es una forma de
+    # mostrar, y rediseñarla mejora también las corridas anteriores.
+    result_card = serializers.JSONField(source="skill.result_card", read_only=True)
+    # Con qué marca se dibuja la ficha fuera de un portal.
+    skill_organization_slug = serializers.SlugField(
+        source="skill.organization.slug", read_only=True, default=None, allow_null=True
+    )
     # Si quien mira puede reanudar, repetir o avanzar esta corrida: el
     # asistente tiene que estar abierto para él y la corrida tiene que ser
     # suya o de una operación que administra. ``null`` cuando se serializa
@@ -867,7 +887,7 @@ class SkillExecutionSerializer(serializers.ModelSerializer):
             "can_continue", "status", "context_label",
             "repository_slug", "project_slug", "document_slug",
             "extra_instructions", "step_instructions", "input_values", "output_mode",
-            "output", "output_structured",
+            "output", "output_structured", "result_card", "skill_organization_slug",
             "edited_output", "edited_at", "edited_by_email", "versions_count",
             "published_sections_count", "unpublished_sections_count",
             "steps_completed", "steps_total", "current_step_position",
@@ -951,7 +971,9 @@ class SkillExecutionSummarySerializer(SkillExecutionSerializer):
 
     class Meta(SkillExecutionSerializer.Meta):
         fields = tuple(
-            f for f in SkillExecutionSerializer.Meta.fields if f not in HEAVY_EXECUTION_FIELDS
+            f for f in SkillExecutionSerializer.Meta.fields
+            # La ficha es del asistente: en un listado iría repetida.
+            if f not in (*HEAVY_EXECUTION_FIELDS, "result_card", "skill_organization_slug")
         ) + ("sections_count", "citations_count", "citations_verified_count", "rerun_of")
         read_only_fields = fields
 

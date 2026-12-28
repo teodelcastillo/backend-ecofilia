@@ -99,6 +99,7 @@ SKILL_FIELDS_IGNORED = (
     "organization",      # ídem: la institución dueña cuando scope='organization'
     "slug",              # identidad de la skill, no contenido de la definición
     "allowed_contexts",  # dónde se la puede correr, no qué produce
+    "result_card",       # cómo se muestra el resultado, no qué produce
     "is_template",
     "is_default_enabled",
     "created_at",
