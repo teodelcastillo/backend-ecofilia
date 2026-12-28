@@ -6,7 +6,14 @@ from rest_framework.test import APITestCase
 
 from apps.skill import result_card_prompt
 from apps.skill.models import ExecutionStatus, Skill, SkillExecution, SkillScope, SkillStep, SkillType
-from apps.skill.result_card import follow_renamed_steps, sources_of, validate_result_card
+from apps.skill.result_card import (
+    BLOCK_FIELDS,
+    follow_renamed_steps,
+    sources_of,
+    upgrade_card,
+    validate_card,
+    validate_result_card,
+)
 from apps.user.models import AuditEvent, Organization
 from apps.user.tests.fixtures import make_superadmin
 
@@ -20,6 +27,7 @@ TABLE = {
         {"key": "resultado", "label": "Resultado", "type": "enum", "allowed_values": ["Cumple", "No cumple"]},
         {"key": "monto", "label": "Monto", "type": "number"},
         {"key": "falta", "label": "Falta", "type": "text"},
+        {"key": "vence", "label": "Vence", "type": "date"},
     ],
 }
 
@@ -35,13 +43,27 @@ def _workflow(slug="flujo", **extra):
     return skill
 
 
+def _one(*blocks, name="Ficha"):
+    return {"name": name, "title": "Ficha", "subtitle": "", "blocks": list(blocks)}
+
+
 def _card(*blocks):
+    return {"version": 2, "cards": [_one(*blocks)]}
+
+
+def _v1(*blocks):
+    """Como se guardaba cuando un asistente tenía una sola ficha."""
     return {"version": 1, "title": "Ficha", "subtitle": "", "blocks": list(blocks)}
+
+
+def _where(column, op, value="", *more, match="todas"):
+    conditions = [{"column": column, "op": op, "value": value}, *more]
+    return {"match": match, "conditions": conditions}
 
 
 SEMAFORO = {
     "type": "semaforo", "title": "Criterios", "width": "completo", "step": "Criterios",
-    "filter": None, "label_column": "criterio", "value_column": "resultado", "detail_column": "",
+    "filter": None, "sort": None, "max_rows": 0, "label_column": "criterio", "value_column": "resultado", "detail_column": "",
     "tones": [{"value": "Cumple", "tone": "ok"}, {"value": "No cumple", "tone": "critico"}],
 }
 
@@ -79,7 +101,7 @@ class ResultCardTestCase(APITestCase):
         self.assertEqual([(s["step"], s["kind"]) for s in sources_of(quick)], [("", "table")])
         card, errors = validate_result_card(_card({**SEMAFORO, "step": ""}), sources_of(quick))
         self.assertEqual(errors, [])
-        self.assertEqual(card["blocks"][0]["step"], "")
+        self.assertEqual(card["cards"][0]["blocks"][0]["step"], "")
 
     def test_rejects_what_does_not_exist(self):
         self.assertIn("no tiene un paso «Otro»", self._errors({**SEMAFORO, "step": "Otro"}))
@@ -96,7 +118,9 @@ class ResultCardTestCase(APITestCase):
         self.assertIn("al menos un bloque", self._errors())
 
     def test_malformed_values_are_errors_and_not_a_crash(self):
-        for raw in ([], "x", 3, {"blocks": "x"}, {"blocks": [None, 3, {"type": []}]},
+        for raw in ([], "x", 3, {"blocks": "x"}, {"blocks": 3}, {"cards": "x"}, {"version": 2, "cards": [3, {"blocks": 3}]},
+                    _v1(None, 3, {"type": []}), _card({**SEMAFORO, "sort": 3}), _card({**SEMAFORO, "filter": {"conditions": 3}}),
+                    _card({**SEMAFORO, "filter": {"conditions": [3, {"column": [], "op": {}}]}}), {"blocks": [None, 3, {"type": []}]},
                     _card({**SEMAFORO, "step": {}, "tones": {"a": 1}}),
                     _card({**SEMAFORO, "tones": ["x"], "filter": [1]}),
                     _card({"type": "tabla", "step": "Criterios", "columns": [{}], "max_rows": "9"})):
@@ -104,12 +128,91 @@ class ResultCardTestCase(APITestCase):
             self.assertIsNone(card, raw)
             self.assertTrue(errors, raw)
 
+    def _ok(self, *blocks):
+        card, errors = validate_card(_one(*blocks), sources_of(self.skill))
+        self.assertEqual(errors, [])
+        return card["blocks"]
+
+    def test_filters_take_several_conditions_and_an_order(self):
+        cinco = {
+            "type": "tabla", "title": "Montos", "step": "Criterios", "columns": ["criterio", "monto"], "max_rows": 5,
+            "filter": _where("resultado", "distinto", "Cumple", {"column": "monto", "op": "desde", "value": 1000.5}),
+            "sort": {"column": "monto", "order": "desc"},
+        }
+        block = self._ok(cinco)[0]
+        self.assertEqual(block["filter"]["match"], "todas")
+        self.assertEqual(block["filter"]["conditions"][1], {"column": "monto", "op": "desde", "value": "1000.5"})
+        self.assertEqual(block["sort"], {"column": "monto", "order": "desc"})
+        self._ok({**SEMAFORO, "filter": _where("vence", "hasta", "2027-03-15")})
+        # «Sin dato» no compara con nada: el valor que venga no se guarda.
+        block = self._ok({**SEMAFORO, "filter": _where("falta", "sin_dato", "x")})[0]
+        self.assertEqual(block["filter"]["conditions"][0]["value"], "")
+
+    def test_rejects_filters_that_cannot_be_evaluated(self):
+        def errors(where=None, sort=None):
+            return self._errors({**SEMAFORO, "filter": where, "sort": sort})
+
+        self.assertIn("compara números o fechas", errors(_where("criterio", "mayor", "3")))
+        self.assertIn("un número, con punto decimal", errors(_where("monto", "mayor", "1.000,50")))
+        self.assertIn("una fecha AAAA-MM-DD", errors(_where("vence", "hasta", "15/03/2027")))
+        self.assertIn("falta el valor", errors(_where("resultado", "igual")))
+        self.assertIn(".op:", errors(_where("resultado", "parecido", "x")))
+        self.assertIn("«nada» no es una columna", errors(_where("nada", "igual", "x")))
+        self.assertIn("«nada» no es una columna", errors(sort={"column": "nada", "order": "asc"}))
+        self.assertIn(".match:", errors(_where("criterio", "igual", "x", match="ninguna")))
+
+    def test_a_single_value_a_part_and_the_whole_analysis(self):
+        dato, parte, seccion, todo = self._ok(
+            {"type": "dato", "title": "", "step": "Criterios", "columns": ["criterio", "vence"]},
+            {"type": "texto", "title": "", "step": "Contexto", "heading": "Antecedentes", "extent": "completo"},
+            {"type": "seccion", "title": "Detalle", "width": "medio"},
+            {"type": "analisis", "title": "", "exclude": ["Contexto"], "extent": "completo"},
+        )
+        self.assertEqual((dato["columns"], dato["filter"], dato["sort"]), (["criterio", "vence"], None, None))
+        self.assertEqual(parte["heading"], "Antecedentes")
+        self.assertEqual(seccion["width"], "completo")
+        self.assertEqual(todo["exclude"], ["Contexto"])
+        self.assertIn("qué dato mostrar", self._errors({"type": "dato", "step": "Criterios", "columns": []}))
+        self.assertIn("necesita título", self._errors({"type": "seccion", "title": ""}))
+        self.assertIn("no tiene un paso «Otro»", self._errors({"type": "analisis", "exclude": ["Otro"]}))
+        self.assertIn("al menos un paso", self._errors({"type": "analisis", "exclude": ["Contexto", "Criterios"]}))
+
+    def test_a_text_step_lists_the_headings_it_was_asked_for(self):
+        self.skill.steps.filter(title="Contexto").update(format_instructions="## Antecedentes\ntexto\n### **Riesgos** ##")
+        self.assertEqual(sources_of(self.skill)[0]["headings"], ["Antecedentes", "Riesgos"])
+
+    def test_several_cards_with_different_names(self):
+        two = {"version": 2, "cards": [_one(SEMAFORO, name="Ejecutiva"), _one(SEMAFORO, name="Completa")]}
+        response = self._put(two)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([c["name"] for c in response.data["card"]["cards"]], ["Ejecutiva", "Completa"])
+
+        two["cards"][1]["name"] = "ejecutiva"
+        self.assertIn("ya hay otra ficha", str(self._put(two).data))
+        self.assertIn("al menos una ficha", str(self._put({"version": 2, "cards": []}).data))
+        self.assertIn("hasta 6 fichas", str(self._put({"version": 2, "cards": [_one(SEMAFORO, name=str(i)) for i in range(7)]}).data))
+
+    def test_a_card_saved_before_still_works(self):
+        old = {k: v for k, v in SEMAFORO.items() if k not in ("sort", "max_rows")}
+        Skill.objects.filter(pk=self.skill.pk).update(
+            result_card=_v1({**old, "filter": {"column": "resultado", "value": "No cumple"}}, {**old, "filter": None})
+        )
+        self.client.force_authenticate(self.superadmin)
+        card = self.client.get(self.url).data["card"]
+        filtered, plain = card["cards"][0]["blocks"]
+        self.assertEqual(filtered["filter"], _where("resultado", "igual", "No cumple"))
+        self.assertEqual(plain, SEMAFORO)
+        # Lo que se lee se puede volver a guardar tal cual, y también lo viejo.
+        self.assertEqual(self._put(card).data["card"], card)
+        self.assertEqual(self._put(_v1(old)).data["card"]["cards"][0]["blocks"], [SEMAFORO])
+        self.assertIsNone(upgrade_card(None))
+
     # -- Guardar ------------------------------------------------------------
 
     def test_save_read_and_remove(self):
         response = self._put(_card(SEMAFORO, {"type": "fuentes", "title": "Fuentes", "step": ""}))
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data["card"]["blocks"][0], SEMAFORO)
+        self.assertEqual(response.data["card"]["cards"][0]["blocks"][0], SEMAFORO)
         event = AuditEvent.objects.get(action="skill.result_card.changed")
         self.assertEqual((event.organization, event.data["blocks_after"]), (self.org, 2))
 
@@ -148,7 +251,8 @@ class ResultCardTestCase(APITestCase):
         self.assertEqual(self._put(_card(SEMAFORO), self.member).status_code, 403)
         response = self.client.get(self.url)
         self.assertEqual((response.status_code, response.data["can_edit"], response.data["can_suggest"]), (200, False, False))
-        self.assertEqual(self.client.post(f"{self.url}suggest/", {"prompt": "x"}, format="json").status_code, 403)
+        for path in ("suggest/", "suggest-prompt/"):
+            self.assertEqual(self.client.post(f"{self.url}{path}", {"prompt": "x"}, format="json").status_code, 403)
         outsider = User.objects.create_user(email="z@z.org", password="x")
         self.client.force_authenticate(outsider)
         self.assertEqual(self.client.get(self.url).status_code, 404)
@@ -167,7 +271,7 @@ class ResultCardTestCase(APITestCase):
         )
         self.assertEqual(response.status_code, 200, response.data)
         self.skill.refresh_from_db()
-        self.assertEqual(self.skill.result_card["blocks"][0]["step"], "Evaluación")
+        self.assertEqual(self.skill.result_card["cards"][0]["blocks"][0]["step"], "Evaluación")
 
     def test_moving_or_removing_steps_is_not_a_rename(self):
         card = _card(SEMAFORO)
@@ -175,10 +279,15 @@ class ResultCardTestCase(APITestCase):
         self.assertEqual(follow_renamed_steps(card, before, [(1, "Criterios"), (2, "Contexto")]), card)
         self.assertEqual(follow_renamed_steps(card, before, [(1, "Contexto")]), card)
 
+    def test_excluded_steps_follow_the_workflow_too(self):
+        card = _card({"type": "analisis", "title": "", "width": "completo", "exclude": ["Contexto", "Criterios"]})
+        after = follow_renamed_steps(card, [(1, "Contexto"), (2, "Criterios"), (3, "Cierre")], [(1, "Marco"), (3, "Cierre")])
+        self.assertEqual(after["cards"][0]["blocks"][0]["exclude"], ["Marco"])
+
     def test_the_copy_keeps_the_card(self):
         self._put(_card(SEMAFORO))
         slug = self.client.post("/api/skills/flujo/duplicate/", {}, format="json").data["slug"]
-        self.assertEqual(Skill.objects.get(slug=slug).result_card["blocks"], [SEMAFORO])
+        self.assertEqual(Skill.objects.get(slug=slug).result_card["cards"][0]["blocks"], [SEMAFORO])
 
     # -- En la corrida ------------------------------------------------------
 
@@ -188,7 +297,7 @@ class ResultCardTestCase(APITestCase):
         )
         self._put(_card(SEMAFORO))
         detail = self.client.get(f"/api/skills/executions/{execution.pk}/").data
-        self.assertEqual(detail["result_card"]["blocks"], [SEMAFORO])
+        self.assertEqual(detail["result_card"]["cards"][0]["blocks"], [SEMAFORO])
         self.assertEqual(detail["skill_organization_slug"], "inst-a")
         listed = self.client.get("/api/skills/executions/?view=summary").data
         rows = listed["results"] if isinstance(listed, dict) else listed
@@ -221,7 +330,7 @@ class SuggestCardTestCase(APITestCase):
         return response, call
 
     def _answer(self, *blocks, missing=()):
-        return ({"title": "Ficha", "subtitle": "", "blocks": list(blocks), "missing": list(missing)}, {})
+        return ({"name": "Ejecutiva", "title": "Ficha", "subtitle": "", "blocks": list(blocks), "missing": list(missing)}, {})
 
     def test_proposes_without_saving(self):
         block = _flat(
@@ -248,13 +357,107 @@ class SuggestCardTestCase(APITestCase):
         self.assertEqual((response.status_code, call.call_count), (422, 2))
 
     def test_sends_the_current_card_with_short_keys(self):
-        current = _card({**SEMAFORO, "filter": {"column": "resultado", "value": "Cumple"}})
+        current = _one(
+            {**SEMAFORO, "filter": _where("resultado", "igual", "Cumple"), "sort": {"column": "monto", "order": "desc"}},
+            {"type": "analisis", "exclude": ["Contexto"], "extent": "completo"},
+            name="Ejecutiva",
+        )
         good = _flat(type="texto", title="X", step="p1")
         _, call = self._suggest(self._answer(good), card=current)
         content = call.call_args.args[0][1]["content"]
         self.assertIn("<ficha_actual>", content)
         self.assertIn('"step": "p2"', content)
-        self.assertIn('"filter_column": "resultado"', content)
+        self.assertIn('"conditions": [{"column": "resultado", "op": "igual", "value": "Cumple"}]', content)
+        self.assertIn('"sort_column": "monto"', content)
+        self.assertIn('"exclude": ["p1"]', content)
+        self.assertIn('"name": "Ejecutiva"', content)
+
+    def test_the_prompt_can_ask_for_everything_a_person_can_configure(self):
+        """Lo que el editor permite a mano y lo que el modelo puede devolver son lo mismo."""
+        block = result_card_prompt.RESPONSE_SCHEMA["properties"]["blocks"]["items"]["properties"]
+        flat = {"filter": {"match", "conditions"}, "sort": {"sort_column", "sort_order"}}
+        for fields in BLOCK_FIELDS.values():
+            for field in fields:
+                self.assertLessEqual(flat.get(field, {field}), set(block))
+        for kind in BLOCK_FIELDS:
+            self.assertIn(f"- {kind}:", result_card_prompt.SYSTEM)
+
+    def test_translates_filters_order_and_excluded_steps(self):
+        response, _ = self._suggest(self._answer(
+            _flat(
+                type="tabla", title="Montos", step="p2", sort_column="monto", sort_order="desc", max_rows=5,
+                match="alguna", conditions=[{"column": "resultado", "op": "distinto", "value": "Cumple"}],
+            ),
+            _flat(type="analisis", title="Todo", exclude=["p1"], extent="completo"),
+        ))
+        self.assertEqual(response.status_code, 200, response.data)
+        card = response.data["card"]
+        self.assertEqual(card["name"], "Ejecutiva")
+        self.assertEqual(card["blocks"][0]["filter"], _where("resultado", "distinto", "Cumple", match="alguna"))
+        self.assertEqual(card["blocks"][0]["sort"], {"column": "monto", "order": "desc"})
+        self.assertEqual(card["blocks"][1]["exclude"], ["Contexto"])
+
+    def test_only_the_definition_travels_to_the_model(self):
+        SkillExecution.objects.create(
+            skill=self.skill, owner=self.superadmin, status=ExecutionStatus.COMPLETED, output="DATO-DE-LA-OPERACION"
+        )
+        _, call = self._suggest(self._answer(_flat(type="texto", title="X", step="p1")))
+        sent = str(call.call_args.args[0])
+        self.assertIn("qué hace: Contá el contexto", sent)
+        self.assertNotIn("DATO-DE-LA-OPERACION", sent)
+
+    # -- El pedido, sugerido por la IA --------------------------------------
+
+    def _post(self, url, answer, **payload):
+        with patch.object(result_card_prompt, "resolve_model", return_value="claude-x"), patch.object(
+            result_card_prompt, "anthropic_structured_completion", side_effect=[answer]
+        ) as call:
+            return self.client.post(url, payload, format="json"), call
+
+    def test_suggests_the_prompt_from_the_workflow(self):
+        url = "/api/skills/flujo/result-card/suggest-prompt/"
+        ideas = [{"name": "Ejecutiva", "prompt": " Mostrá los criterios. "}, {"name": "", "prompt": ""}]
+        response, call = self._post(url, ({"ideas": ideas}, {}), card=None)
+        self.assertEqual(response.data, {"ideas": [{"name": "Ejecutiva", "prompt": "Mostrá los criterios."}]})
+        sent = call.call_args.args[0][1]["content"]
+        self.assertIn("resultado (Resultado) · enum · valores: Cumple | No cumple", sent)
+        self.assertNotIn("<ficha_actual>", sent)
+
+        response, call = self._post(url, ({"ideas": ideas}, {}), card=_one(SEMAFORO))
+        self.assertIn("<ficha_actual>", call.call_args.args[0][1]["content"])
+        self.assertEqual(self._post(url, ({"ideas": []}, {}))[0].status_code, 422)
+        self.assertEqual(self._post(url, RuntimeError("sin red"))[0].status_code, 502)
+
+        self.client.force_authenticate(User.objects.create_user(email="m@a.org", password="x"))
+        response, call = self._post(url, ({"ideas": ideas}, {}))
+        self.assertEqual((response.status_code, call.call_count), (404, 0))
+
+    # -- Columnas para un paso ----------------------------------------------
+
+    def test_suggests_only_new_and_valid_columns(self):
+        url = "/api/skills/suggest-columns/"
+        base = {"allowed_values": [], "prompt_hint": ""}
+        answer = {"columns": [
+            {**base, "label": "Criterio", "type": "text"},
+            {**base, "label": "País", "type": "text", "prompt_hint": "Dónde se ejecuta"},
+            {**base, "label": "Pais", "type": "text"},
+            {**base, "label": "Estado", "type": "enum"},
+            {**base, "label": "Riesgo", "type": "enum", "allowed_values": ["Alto", "Bajo"]},
+        ]}
+        response, call = self._post(
+            url, (answer, {}), title="Criterios", instructions="Evaluá", need="El país",
+            columns=[*TABLE["columns"], {"key": "", "label": "a medio escribir"}, "x", 3],
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([c["key"] for c in response.data["columns"]], ["pais", "pais_2", "riesgo"])
+        self.assertEqual(response.data["columns"][0]["prompt_hint"], "Dónde se ejecuta")
+        self.assertIn("<se_quiere_mostrar>\nEl país", call.call_args.args[0][1]["content"])
+
+        for body in ({}, {"title": 3}, {"title": "x", "columns": "x"}):
+            response, call = self._post(url, (answer, {}), **body)
+            self.assertEqual((response.status_code, call.call_count), (400, 0), body)
+        self.client.force_authenticate(User.objects.create_user(email="m@a.org", password="x"))
+        self.assertEqual(self._post(url, (answer, {}), title="x")[0].status_code, 403)
 
     def test_provider_failure_is_a_502(self):
         response, _ = self._suggest(RuntimeError("sin red"))

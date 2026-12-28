@@ -29,7 +29,7 @@ from apps.skill.models import (
     StepReasoningEffort,
     SkillType,
 )
-from apps.skill.result_card import follow_renamed_steps
+from apps.skill.result_card import follow_renamed_steps, upgrade_card
 from apps.skill.table_schema import (
     TableSchemaError,
     normalize_table_schema,
@@ -846,7 +846,7 @@ class SkillExecutionSerializer(serializers.ModelSerializer):
     skill_members_can_run = serializers.BooleanField(source="skill.members_can_run", read_only=True)
     # La ficha vigente del asistente, no la que tenía al correr: es una forma de
     # mostrar, y rediseñarla mejora también las corridas anteriores.
-    result_card = serializers.JSONField(source="skill.result_card", read_only=True)
+    result_card = serializers.SerializerMethodField()
     # Con qué marca se dibuja la ficha fuera de un portal.
     skill_organization_slug = serializers.SlugField(
         source="skill.organization.slug", read_only=True, default=None, allow_null=True
@@ -920,6 +920,9 @@ class SkillExecutionSerializer(serializers.ModelSerializer):
 
     def get_versions_count(self, obj) -> int:
         return obj.versions.count() if obj.pk else 0
+
+    def get_result_card(self, obj):
+        return upgrade_card(obj.skill.result_card)
 
     def get_can_continue(self, obj):
         from apps.skill.access import user_can_mutate_execution, user_can_run_skill

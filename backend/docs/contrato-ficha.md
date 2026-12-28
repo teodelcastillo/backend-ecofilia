@@ -16,7 +16,7 @@ muestra lo que la corrida ya trae. De ahí salen tres consecuencias:
 
 Código: `apps/skill/result_card.py` (catálogo y validación),
 `apps/skill/result_card_prompt.py` (diseño por pedido). El dibujo es del front
-(`lib/ficha.ts`, `components/ficha/`).
+(`lib/ficha-vista.ts`, `components/ficha/`), en pantalla y en PDF.
 
 ## La ficha de CAF
 
@@ -27,34 +27,48 @@ plataforma, no en el portal.
 
 ## Plantilla
 
+Un asistente puede tener hasta seis fichas: una para decidir, otra con todo el
+análisis. Se guardan juntas.
+
 ```json
 {
-  "version": 1,
-  "title": "Evaluación de salvaguardas",
-  "subtitle": "Ficha de la operación",
-  "blocks": [
+  "version": 2,
+  "cards": [
     {
-      "type": "semaforo", "title": "Criterios", "width": "completo",
-      "step": "Criterios ambientales", "filter": null,
-      "label_column": "criterio", "value_column": "resultado", "detail_column": "fundamento",
-      "tones": [{"value": "Cumple", "tone": "ok"}, {"value": "No cumple", "tone": "critico"}]
+      "name": "Ejecutiva",
+      "title": "Evaluación de salvaguardas",
+      "subtitle": "Ficha de la operación",
+      "blocks": [
+        {
+          "type": "semaforo", "title": "Lo que no cumple", "width": "completo",
+          "step": "Criterios ambientales",
+          "filter": {"match": "todas", "conditions": [{"column": "resultado", "op": "distinto", "value": "Cumple"}]},
+          "sort": {"column": "resultado", "order": "asc"}, "max_rows": 5,
+          "label_column": "criterio", "value_column": "resultado", "detail_column": "fundamento",
+          "tones": [{"value": "Cumple", "tone": "ok"}, {"value": "No cumple", "tone": "critico"}]
+        }
+      ]
     }
   ]
 }
 ```
 
-Todo bloque lleva `type`, `title` y `width` (`completo`, `medio`, `tercio`).
+`name` distingue una ficha de las otras y no se repite. Todo bloque lleva `type`,
+`title` y `width` (`completo`, `medio`, `tercio`).
 
 | `type` | Qué muestra | Claves propias |
 |---|---|---|
-| `veredicto` | La conclusión, destacada | `step`, `filter`, `value_column`, `detail_column`, `tones` |
-| `semaforo` | Una fila por criterio, con su estado | `step`, `filter`, `label_column`, `value_column`, `detail_column`, `tones` |
-| `indicador` | Un número | `step`, `filter`, `measure`, `column`, `unit` |
-| `grafico` | Barras o dona | `step`, `filter`, `chart`, `group_column`, `measure`, `column` |
-| `tabla` | Columnas elegidas de una tabla | `step`, `filter`, `columns`, `max_rows` |
-| `lista` | Un punto por fila | `step`, `filter`, `label_column`, `text_column` |
-| `texto` | El texto de un paso | `step`, `extent` |
+| `veredicto` | La conclusión, destacada | `step`, `filter`, `sort`, `value_column`, `detail_column`, `tones` |
+| `dato` | Uno o más valores de **una** fila | `step`, `filter`, `sort`, `columns` |
+| `indicador` | Un número calculado | `step`, `filter`, `measure`, `column`, `unit` |
+| `semaforo` | Una fila por criterio, con su estado | `step`, `filter`, `sort`, `max_rows`, `label_column`, `value_column`, `detail_column`, `tones` |
+| `grafico` | Barras o dona | `step`, `filter`, `max_rows`, `chart`, `group_column`, `measure`, `column` |
+| `tabla` | Columnas elegidas de una tabla | `step`, `filter`, `sort`, `max_rows`, `columns` |
+| `lista` | Un punto por fila | `step`, `filter`, `sort`, `max_rows`, `label_column`, `text_column` |
+| `texto` | El texto de un paso, o un apartado | `step`, `heading`, `extent` |
+| `analisis` | Todos los pasos, menos los excluidos | `exclude`, `extent` |
 | `fuentes` | Los documentos citados | `step` |
+| `seccion` | Un título que separa partes | `text` |
 | `nota` | Un texto fijo | `text` |
 
 - `measure`: `filas`, `suma`, `promedio`. `chart`: `barras`, `dona`. `extent`:
@@ -63,35 +77,77 @@ Todo bloque lleva `type`, `title` y `width` (`completo`, `medio`, `tercio`).
 - `step` es el **título** del paso, no su id: guardar un workflow borra y recrea
   los pasos. En una skill rápida es `""`. Si se renombra un paso, la ficha lo
   sigue por posición.
+- `analisis` guarda lo que **no** va: un paso que se agregue después al workflow
+  aparece solo.
+- `heading` es un apartado del texto; vacío es todo. Si una corrida no lo trae,
+  el bloque lo dice.
+- `max_rows` en `0` son todas.
+
+### Filtro y orden
+
+`filter` es `null` o `{match, conditions}`: `match` es `todas` o `alguna`, y cada
+condición es `{column, op, value}`.
+
+| `op` | Vale para |
+|---|---|
+| `igual`, `distinto` | cualquier columna |
+| `contiene` | texto |
+| `mayor`, `menor`, `desde`, `hasta` | números (`"1000.5"`) y fechas (`AAAA-MM-DD`) |
+| `con_dato`, `sin_dato` | cualquier columna, con `value` vacío |
+
+Una celda que no se puede comparar queda afuera: no se supone de qué lado cae.
+`sort` es `null` o `{column, order}` (`asc`, `desc`). Una columna de valores
+cerrados se ordena como están declarados, y las celdas vacías van al final.
+
+### Fichas de la versión 1
+
+La primera versión guardaba una sola ficha, con filtros de una condición. Se
+convierte al leerla (`upgrade_card`), sin migración: las respuestas son siempre
+versión 2.
+
+El front lee las dos versiones y el anterior sólo la 1, así que **un cambio de
+versión se publica primero en el front**.
 
 ## Endpoints
 
 ### `GET /api/skills/{slug}/result-card/`
 
-`{card, sources, can_edit, can_suggest}`. `card` es `null` si no tiene.
-`sources` son los pasos con sus columnas: de ahí elige el editor.
+`{card, sources, can_edit, can_suggest}`. `card` son las fichas guardadas, o
+`null` si no tiene. `sources` son los pasos con sus columnas y, en los de texto,
+los apartados que piden las instrucciones (`headings`): de ahí elige el editor.
 
 ### `PUT /api/skills/{slug}/result-card/`
 
-`{"card": {…}}`, o `{"card": null}` para quitarla. **400** con los errores si un
-bloque apunta a un paso o a una columna que no existe. Auditoría:
-`skill.result_card.changed`.
+`{"card": {"version": 2, "cards": […]}}`, o `{"card": null}` para quitarlas.
+**400** con los errores (`cards[0].blocks[2].column: …`) si un bloque apunta a un
+paso o a una columna que no existe. Auditoría: `skill.result_card.changed`.
 
-### `POST /api/skills/{slug}/result-card/suggest/`
+### Sugerencias de la IA
 
-`{"prompt": "…", "card": {…}}`; `card` es opcional y sirve para pedir cambios
-sobre la actual. Responde `{card, missing}` y **no guarda**: quien edita la
-revisa y la guarda con `PUT`. `missing` es lo que se pidió y ningún paso trae.
+Ninguna guarda: lo que devuelven es un borrador para revisar en el editor.
 
-Al modelo van el pedido, los títulos de los pasos y sus columnas, nunca datos de
-corridas. Lo que devuelve pasa por la misma validación que el `PUT`, con un
-reintento.
+| Endpoint | Recibe | Responde |
+|---|---|---|
+| `POST /api/skills/{slug}/result-card/suggest/` | `{prompt, card?}` | `{card, missing}` |
+| `POST /api/skills/{slug}/result-card/suggest-prompt/` | `{card?}` | `{ideas: [{name, prompt}]}` |
+| `POST /api/skills/suggest-columns/` | `{name, title, instructions, columns, need}` | `{columns}` |
+
+- `suggest` arma o cambia **una** ficha; `card` es la que se está editando.
+  `missing` es lo que se pidió y ningún paso trae. Pasa por la misma validación
+  que el `PUT`, con un reintento.
+- `suggest-prompt` escribe el pedido a partir del propio workflow.
+- `suggest-columns` propone columnas nuevas para un paso que devuelve una tabla,
+  con la forma de `table_schema`. Recibe el paso como está en el editor, así que
+  sirve para un workflow sin guardar.
+
+Al modelo va sólo la definición: títulos, columnas, apartados y el comienzo de las
+instrucciones de cada paso. Nunca los datos de una corrida.
 
 | Código | Cuándo |
 |---|---|
-| 400 | falta el pedido o la ficha enviada no es válida |
-| 403 | sin permiso para editar el asistente |
-| 422 | no se pudo armar una ficha válida con ese pedido |
+| 400 | falta el pedido |
+| 403 | no puede editar el asistente o no puede ejecutar asistentes |
+| 422 | no se pudo armar una propuesta válida |
 | 502 | falló el proveedor del modelo |
 
 `FICHA_ESFUERZO` (variable de entorno, por defecto `low`) es el esfuerzo del
@@ -99,6 +155,6 @@ modelo.
 
 ## En otras respuestas
 
-- `Skill.has_result_card`: si tiene ficha.
-- Detalle de una corrida: `result_card` (la plantilla **actual** del asistente) y
+- `Skill.has_result_card`: si tiene alguna ficha.
+- Detalle de una corrida: `result_card` (las fichas **actuales** del asistente) y
   `skill_organization_slug`. No van en los listados.
