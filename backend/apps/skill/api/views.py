@@ -71,8 +71,14 @@ from apps.skill.services import (
 )
 from apps.skill.dispatch import dispatch_execution
 from apps.skill.duplicate import duplicate_skill
-from apps.skill.result_card import sources_of, validate_result_card
-from apps.skill.result_card_prompt import MAX_PROMPT, CardSuggestionError, suggest_card
+from apps.skill.result_card import count_blocks, sources_of, upgrade_card, validate_result_card
+from apps.skill.result_card_prompt import (
+    MAX_PROMPT,
+    CardSuggestionError,
+    suggest_card,
+    suggest_columns,
+    suggest_prompts,
+)
 from apps.skill.launch import create_execution, resolve_effective_output
 from apps.skill.tasks import run_skill_task
 from apps.skill.visibility import user_can_see_skill, visible_skills
@@ -266,10 +272,10 @@ class SkillViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["get", "put"], url_path="result-card")
     def result_card(self, request, slug=None):
         """
-        La ficha del asistente: su resultado visual, aparte del informe.
+        Las fichas del asistente: su resultado visual, aparte del informe.
 
-        GET /api/skills/{slug}/result-card/   {card, sources, can_edit}
-        PUT /api/skills/{slug}/result-card/   {"card": {...} | null}
+        GET /api/skills/{slug}/result-card/   {card, sources, can_edit, can_suggest}
+        PUT /api/skills/{slug}/result-card/   {"card": {version, cards: [...]} | null}
 
         Tiene endpoint propio y no va en el PATCH del asistente: ese guardado
         revalida la definición y recrea los pasos, y cambiar cómo se muestra un
@@ -296,16 +302,40 @@ class SkillViewSet(viewsets.ModelViewSet):
                         organization=skill.organization,
                         target=skill,
                         data={
-                            "blocks_before": len((before or {}).get("blocks") or []),
-                            "blocks_after": len((card or {}).get("blocks") or []),
+                            "blocks_before": count_blocks(before),
+                            "blocks_after": count_blocks(card),
                         },
                     )
         return Response({
-            "card": skill.result_card,
+            "card": upgrade_card(skill.result_card),
             "sources": sources,
             "can_edit": skill.can_edit(request.user),
             "can_suggest": skill.can_edit(request.user) and user_can_run_assistants(request.user),
         })
+
+    def _suggestion(self, build, label: str) -> Response:
+        """La respuesta de una sugerencia del modelo, o su error dicho en castellano."""
+        try:
+            return Response(build())
+        except CardSuggestionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        except Exception:  # noqa: BLE001 — red, límite o corte del proveedor
+            logger.exception("No se pudo sugerir %s", label)
+            return Response(
+                {"detail": "El asistente de diseño no respondió. Probá de nuevo en un momento."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+    def _skill_to_design(self) -> Skill:
+        """El asistente, si quien pide puede diseñarle la ficha con la IA.
+
+        Llama al modelo, así que además de editarlo hay que poder ejecutar
+        asistentes.
+        """
+        skill = self.get_object()
+        if not skill.can_edit(self.request.user) or not user_can_run_assistants(self.request.user):
+            raise PermissionDenied("Sólo un administrador de Ecofilia diseña la ficha con un pedido.")
+        return skill
 
     @action(detail=True, methods=["post"], url_path="result-card/suggest", url_name="result-card-suggest")
     def suggest_result_card(self, request, slug=None):
@@ -315,12 +345,9 @@ class SkillViewSet(viewsets.ModelViewSet):
         POST /api/skills/{slug}/result-card/suggest/   {"prompt": "...", "card": {...} | null}
         → {card, missing}
 
-        Llama al modelo, así que además de editar el asistente hay que poder
-        ejecutar asistentes.
+        ``card`` es una sola ficha: la que se está editando.
         """
-        skill = self.get_object()
-        if not skill.can_edit(request.user) or not user_can_run_assistants(request.user):
-            raise PermissionDenied("Sólo un administrador de Ecofilia diseña la ficha con un pedido.")
+        skill = self._skill_to_design()
         payload = request.data if hasattr(request.data, "get") else {}
         prompt = payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
@@ -328,19 +355,65 @@ class SkillViewSet(viewsets.ModelViewSet):
         if len(prompt) > MAX_PROMPT:
             raise ValidationError({"prompt": f"Hasta {MAX_PROMPT} caracteres."})
         current = payload.get("card")
-        try:
+
+        def build():
             card, missing = suggest_card(
                 skill, sources_of(skill), prompt.strip(), current if isinstance(current, dict) else None
             )
-        except CardSuggestionError as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
-        except Exception:  # noqa: BLE001 — red, límite o corte del proveedor
-            logger.exception("No se pudo sugerir la ficha de %s", skill.slug)
-            return Response(
-                {"detail": "El asistente de diseño no respondió. Probá de nuevo en un momento."},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
-        return Response({"card": card, "missing": missing})
+            return {"card": card, "missing": missing}
+
+        return self._suggestion(build, f"la ficha de {skill.slug}")
+
+    @action(
+        detail=True, methods=["post"], url_path="result-card/suggest-prompt", url_name="result-card-suggest-prompt"
+    )
+    def suggest_result_card_prompt(self, request, slug=None):
+        """
+        Pedidos de ficha escritos por la IA a partir del propio workflow.
+
+        POST /api/skills/{slug}/result-card/suggest-prompt/   {"card": {...} | null}
+        → {ideas: [{name, prompt}]}
+
+        No diseña ni guarda: deja un pedido listo para que alguien lo ajuste.
+        """
+        skill = self._skill_to_design()
+        payload = request.data if hasattr(request.data, "get") else {}
+        current = payload.get("card")
+        return self._suggestion(
+            lambda: {
+                "ideas": suggest_prompts(skill, sources_of(skill), current if isinstance(current, dict) else None)
+            },
+            f"un pedido de ficha para {skill.slug}",
+        )
+
+    @action(detail=False, methods=["post"], url_path="suggest-columns", url_name="suggest-columns")
+    def suggest_step_columns(self, request):
+        """
+        Columnas para un paso que devuelve una tabla, pensadas para su ficha.
+
+        POST /api/skills/suggest-columns/
+        {"name", "title", "instructions", "columns": [...], "need"} → {columns}
+
+        Recibe el paso como está en el editor, sin guardar: sirve también para
+        un workflow que todavía no existe. Devuelve sólo columnas nuevas.
+        """
+        if not user_can_run_assistants(request.user):
+            raise PermissionDenied("Sólo un administrador de Ecofilia pide sugerencias.")
+        payload = request.data if hasattr(request.data, "get") else {}
+        texts = {}
+        for key in ("name", "title", "instructions", "need"):
+            value = payload.get(key) or ""
+            if not isinstance(value, str) or len(value) > 20_000:
+                raise ValidationError({key: "Tiene que ser un texto de hasta 20.000 caracteres."})
+            texts[key] = value.strip()
+        columns = payload.get("columns") or []
+        if not isinstance(columns, list):
+            raise ValidationError({"columns": "Tiene que ser una lista."})
+        if not (texts["title"] or texts["instructions"] or texts["need"]):
+            raise ValidationError({"instructions": "Contá qué hace el paso o qué querés poder mostrar."})
+        return self._suggestion(
+            lambda: {"columns": suggest_columns(columns=columns, **texts)}, "las columnas de un paso"
+        )
 
     @action(detail=False, methods=["get"], url_path="organizations")
     def organizations(self, request):
