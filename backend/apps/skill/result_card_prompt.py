@@ -7,9 +7,10 @@ Lo que Claude propone alrededor de la ficha de un asistente.
   ficha pueda mostrar lo que hace falta.
 
 El modelo no diseña libremente: elige y ordena bloques del catálogo
-(``result_card.BLOCK_FIELDS``) sobre los datos que el workflow produce. Lo que
-devuelve pasa por la misma validación que una ficha hecha a mano y **nada se
-guarda**: son borradores que alguien revisa en el editor.
+(``result_card.BLOCK_FIELDS``) sobre los datos que el workflow produce. Si el
+workflow sólo escribe texto, propone además la síntesis que lo digiere en tablas
+(``card_synthesis``). Lo que devuelve pasa por la misma validación que una ficha
+hecha a mano y **nada se guarda**: son borradores que alguien revisa en el editor.
 
 Sólo viaja la definición (pasos, instrucciones y columnas), nunca el contenido
 de una corrida: diseñar no necesita los datos de ninguna operación.
@@ -35,22 +36,30 @@ from apps.document.utils.llm import (
 from apps.skill.result_card import (
     BLOCK_FIELDS,
     CHARTS,
+    COMMON_FIELDS,
     EXTENTS,
+    ICONS,
     MATCHES,
     MAX_NAME,
+    MAX_SYNTHESIS,
+    MAX_SYNTHESIS_COLUMNS,
     MEASURES,
     OPERATORS,
     ORDERS,
     WIDTHS,
+    synthesis_sources,
     validate_card,
+    validate_synthesis,
 )
 from apps.skill.models import SkillType
 from apps.skill.table_schema import TABLE_COLUMN_TYPES, TableSchemaError, normalize_table_schema
 from apps.user.institution_config import TONES
 
 MAX_PROMPT = 4000
-# De cada paso alcanza con el comienzo: es para saber de qué se trata.
-_MAX_INSTRUCTIONS = 500
+# De cada paso alcanza con el comienzo de lo que hace y el final de su formato:
+# ahí suele estar cómo cierra, que son los estados que la ficha puede mostrar.
+_MAX_INSTRUCTIONS = 700
+_MAX_FORMAT = 500
 _TIMEOUT = 120.0
 _MAX_TOKENS = 16_000
 _EFFORT = os.environ.get("FICHA_ESFUERZO", "low")
@@ -81,7 +90,20 @@ def _object(properties: dict) -> dict:
     }
 
 
+_COLUMN = {
+    "label": _string("El nombre que se ve, en español"),
+    "type": _enum(sorted(TABLE_COLUMN_TYPES)),
+    "allowed_values": _list(_string()),
+    "prompt_hint": _string("Qué va en esa columna, en una frase"),
+}
+
 RESPONSE_SCHEMA = _object({
+    # Primero, porque los bloques se apoyan en ella.
+    "synthesis": _list(_object({
+        "name": _string("De una a tres palabras"),
+        "instructions": _string("Qué es una fila y qué filas van"),
+        "columns": _list(_object({"key": _string("En minúsculas, sin espacios ni tildes"), **_COLUMN})),
+    })),
     "name": _string("Nombre corto para distinguirla de otras fichas del mismo asistente"),
     "title": _string(),
     "subtitle": _string(),
@@ -89,7 +111,8 @@ RESPONSE_SCHEMA = _object({
         "type": _enum(BLOCK_FIELDS),
         "title": _string(),
         "width": _enum(WIDTHS),
-        "step": _string("Clave del paso (p1, p2…) o vacío"),
+        "icon": _enum(ICONS),
+        "step": _string("Clave del paso (p1…), de la síntesis (s1…, n1…) o vacío"),
         "match": _enum(MATCHES),
         "conditions": _list(_object({"column": _string(), "op": _enum(OPERATORS), "value": _string()})),
         "sort_column": _string(),
@@ -98,6 +121,8 @@ RESPONSE_SCHEMA = _object({
         "label_column": _string(),
         "value_column": _string(),
         "detail_column": _string(),
+        "missing_column": _string(),
+        "date_column": _string(),
         "text_column": _string(),
         "group_column": _string(),
         "column": _string(),
@@ -115,26 +140,58 @@ RESPONSE_SCHEMA = _object({
 })
 
 _CATALOGUE = """\
-Catálogo (entre paréntesis, los campos que usa cada tipo):
-- veredicto: una conclusión en grande, de UNA fila (step, filtro para elegir la \
-fila, value_column, detail_column opcional, tones).
+Catálogo (entre paréntesis, los campos que usa cada tipo).
+
+Se exploran: cada fila es un ítem que, al tocarlo, abre todo su detalle.
+- recorrido: los ítems como etapas unidas por una línea, cada una con el color de \
+su estado y un aviso si hay una brecha o falta información; al lado se abre el \
+detalle. Es el corazón de una ficha de evaluación: criterios, requisitos, etapas. \
+De 3 a 12 ítems (step, label_column: un nombre corto, value_column: el estado, \
+detail_column: qué encontró, missing_column opcional: qué falta para confirmarlo, \
+group_column opcional: la categoría, cada una en su propia línea, tones, filtro, \
+orden, max_rows).
+- tarjetas: una tarjeta por ítem, con la letra y el color de su categoría y \
+contadores por categoría que filtran. Para actividades, componentes, riesgos, \
+hallazgos, compromisos (step, label_column, value_column opcional, detail_column \
+opcional, missing_column opcional, group_column opcional, tones, filtro, orden, \
+max_rows).
+- matriz: un cuadro de colores que cruza dos categorías, por ejemplo componente y \
+objetivo (step, label_column: las filas, group_column: las columnas, value_column: \
+el estado de cada cruce, detail_column opcional, tones, filtro).
+- linea: una línea de tiempo (step, label_column, date_column: de tipo date, \
+value_column opcional, detail_column opcional, tones, filtro, max_rows).
+- semaforo: una línea por ítem con su estado en color, compacta; para listas \
+largas (step, label_column, value_column, detail_column opcional, tones, filtro, \
+orden, max_rows).
+
+Resumen: se entienden de un vistazo.
+- veredicto: una conclusión en grande, en una tarjeta del color de su estado, de \
+UNA fila (step, filtro para elegir la fila, value_column, detail_column opcional: \
+el porqué, tones).
+- avance: qué parte del total está en cada estado, en una barra partida que filtra \
+el resto de la ficha (step, value_column, tones, filtro).
+- indicador: un número grande calculado sobre las filas (step, measure: filas | \
+suma | promedio, column si no es filas, unit, filtro).
 - dato: uno o varios valores sueltos de UNA fila, cada uno con el nombre de su \
 columna: «País: Perú», «Vence: 15/03/2027» (step, filtro para elegir la fila, \
 columns: las que se muestran, en orden).
-- indicador: un número calculado sobre las filas (step, measure: filas | suma | \
-promedio, column si no es filas, unit, filtro).
-- semaforo: una línea por fila con su estado en color (step, label_column, \
-value_column, detail_column opcional, tones, filtro, orden, max_rows).
+- bandera: la bandera y el nombre del país. Si el workflow corre sobre una \
+operación, step y value_column vacíos: es el país que cargó el equipo. Si no, la \
+columna que dice el país (step, value_column, filtro); con varios países, van todos. \
+Va en tercio, arriba, cuando importa de qué país se habla.
 - grafico: barras o dona, por categoría (step, chart, group_column, measure, \
 column si no es filas, filtro, max_rows: cuántas barras).
-- tabla: filas y columnas (step, columns: vacío son todas, filtro, orden, max_rows).
 - lista: puntos con etiqueta y texto; omite las filas sin texto. Sirve para \
 pendientes o faltantes (step, label_column, text_column, filtro, orden, max_rows).
+- fuentes: de qué documentos sale la evidencia, en una barra partida (step, o \
+vacío para toda la corrida).
+
+Detalle: para leer. No son lo visual de la ficha.
+- analisis: TODOS los pasos, plegados uno debajo del otro, incluidos los que se \
+agreguen después al workflow (exclude: los pasos que no van, extent para los textos).
 - texto: lo que escribió un paso de texto (step, extent: completo | resumen, \
 heading: vacío es todo el texto; con uno de sus apartados, sólo esa parte).
-- analisis: TODOS los pasos, uno debajo del otro, incluidos los que se agreguen \
-después al workflow (exclude: los pasos que no van, extent para los textos).
-- fuentes: de qué documentos salen las citas (step, o vacío para toda la corrida).
+- tabla: filas y columnas (step, columns: vacío son todas, filtro, orden, max_rows).
 - seccion: un título que separa partes de una ficha larga (title, text opcional).
 - nota: un aviso fijo (text).
 
@@ -149,29 +206,65 @@ decimal y sin separador de miles; las fechas, AAAA-MM-DD.
 max_rows salen los «primeros N»: los cinco montos más altos son sort_column \
 monto, sort_order desc, max_rows 5. max_rows 0 son todas."""
 
+_SYNTHESIS = f"""\
+La síntesis: tablas propias de la ficha.
+- Un paso de texto no tiene estados, categorías ni datos sueltos: con él sólo se \
+puede mostrar prosa. La síntesis lo resuelve: después del análisis, lee lo que los \
+pasos escribieron y completa las tablas que vos definas. No cambia el workflow ni \
+sale en el informe.
+- Definila en synthesis cuando lo visual no se pueda armar con las tablas que ya \
+hay. Si los pasos de tabla alcanzan, dejala vacía.
+- Hasta {MAX_SYNTHESIS} tablas en total, y hasta {MAX_SYNTHESIS_COLUMNS} columnas cada una; con una \
+o dos suele alcanzar. Las nuevas se nombran n1, n2… en el orden en que las devolvés; \
+las que ya están, s1, s2…. Para sumarle columnas a una que ya está, devolvé una con \
+su mismo nombre y sólo las columnas nuevas.
+- La principal tiene una fila por ítem de lo que el workflow evalúa (criterio, \
+riesgo, actividad, compromiso): el nombre corto; el estado, un enum de dos a seis \
+valores que incluya uno para «Falta información»; qué se encontró; qué falta para \
+confirmarlo; y, si sirve, su categoría, un enum corto.
+- Cuando hay una conclusión general o datos clave (país, monto, plazo), una segunda \
+tabla de UNA fila los junta: la conclusión como enum, su porqué y una columna por \
+dato. instructions lo dice: «Una sola fila».
+- Los valores de un enum salen de cómo concluye el workflow: usá los suyos si sus \
+instrucciones los nombran.
+- Sólo se le puede pedir lo que los pasos analizan. prompt_hint dice qué va en la \
+columna, en una frase. Las columnas de los bloques nombran su key.
+"""
+
 SYSTEM = f"""\
-Diseñás la ficha de un workflow de análisis: la vista visual de su resultado, \
-aparte del informe. Armás la ficha eligiendo y ordenando bloques de un catálogo. \
-No escribís contenido: cada bloque muestra un dato que el workflow ya produce.
+Diseñás la ficha de un workflow de análisis: su resultado visual, aparte del \
+informe. Es una pieza que se mira y se explora, no un documento: conclusiones en \
+grande, colores, recorridos, tarjetas y gráficos que se tocan para ver el detalle. \
+El informe en Word ya existe; una ficha que vuelve a mostrar su texto en recuadros \
+no sirve.
+
+Armás la ficha eligiendo y ordenando bloques de un catálogo. No escribís contenido: \
+cada bloque muestra un dato que el workflow produce.
 
 {_CATALOGUE}
 
-Cuánto mostrar lo decide el pedido, y se respeta tal cual:
-- Si piden todo o el detalle completo, que no quede ningún paso afuera: un \
-bloque analisis con extent completo, o un bloque por paso sin límite de filas. \
-Podés poner arriba lo más importante.
-- Si piden una parte, sólo esa parte.
-- Si piden un dato puntual, la ficha puede ser un único bloque.
-- Si no lo dicen, una vista corta para quien no va a leer el informe: entre 4 y \
-8 bloques, lo más importante arriba y resúmenes en vez de textos completos.
+{_SYNTHESIS}
+Cómo se arma:
+- Arriba, la respuesta: uno o dos veredicto, o una portada de dato e indicador, en \
+medio o tercio. Después, el panorama: avance, un grafico, indicadores. En el \
+centro, lo que se explora: recorrido, tarjetas, matriz o linea, a todo el ancho. \
+Al final, lo que falta y las fuentes.
+- Al menos la mitad de los bloques son visuales, y nunca faltan un bloque que se \
+explora y una conclusión, salvo que pidan otra cosa. Usá la forma que mejor \
+responde a los datos, y no repitas la misma información en dos formas seguidas.
+- texto, tabla y analisis van sólo si piden leer o ver todo, y al final. Si piden \
+«todo» o «el detalle completo», que no quede ningún paso afuera: lo visual arriba y \
+un bloque analisis con extent completo abajo.
+- Si piden una parte, sólo esa parte. Si piden un dato puntual, la ficha puede ser \
+un único bloque. Si no dicen cuánto, entre 5 y 8 bloques.
 
 Fidelidad al workflow:
-- Usá sólo los pasos, las columnas y los apartados de la lista, por su clave o \
-nombre exactos. Los bloques de tabla necesitan un paso «tabla»; «texto», un paso \
-«texto».
-- Si piden un dato que ningún paso produce, no lo reemplaces por otro parecido: \
-dejalo afuera y decí en missing, en una frase, qué falta y qué paso o columna \
-habría que agregar al workflow. Si no falta nada, missing va vacío.
+- Usá sólo los pasos, las columnas y los apartados de la lista, y los de la \
+síntesis, por su clave o nombre exactos. Los bloques con filtro necesitan una \
+tabla: un paso «tabla» o la síntesis; «texto», un paso «texto».
+- Si piden un dato que ningún paso analiza, no lo reemplaces por otro parecido: \
+dejalo afuera y decí en missing, en una frase, qué falta y qué paso habría que \
+agregar al workflow. Si no falta nada, missing va vacío.
 - La nota y la sección dicen lo mismo en todos los análisis: sirven para \
 explicar cómo leer la ficha. Nunca pongas ahí un resultado, una cifra ni una \
 conclusión.
@@ -180,15 +273,17 @@ Reglas:
 - Para suma y promedio, la columna tiene que ser de tipo number.
 - tones asigna un tono a cada valor de value_column: ok (favorable), atencion, \
 brecha (hay algo por mejorar), critico (desfavorable), pendiente (falta \
-información), neutro. Si la columna tiene valores permitidos, cubrilos todos.
+información), neutro. Si la columna tiene valores permitidos, cubrilos todos, y \
+usá los mismos tonos en todos los bloques que muestran esa columna.
+- icon acompaña al título: elegí el que corresponda al tema, o vacío.
 - width: completo, medio (dos por fila) o tercio (tres por fila). Que las filas \
-queden completas.
+queden completas. recorrido, tarjetas, matriz y linea van en completo.
 - Los colores, el logo y la tipografía son institucionales y no se eligen. Si te \
 los piden, decilo en missing.
 - Los campos que un tipo no usa van con texto vacío, lista vacía, 0 o su primera \
 opción.
 - Si hay una ficha actual, cambiá sólo lo que piden y devolvela completa, con su \
-nombre.
+nombre. Si piden que sea más visual, reemplazá lo que sólo muestra texto.
 - Títulos en español, cortos y concretos. name, de una a tres palabras: \
 «Ejecutiva», «Completa», «Vencimientos».
 """
@@ -201,26 +296,34 @@ PROMPT_SCHEMA = _object({
 })
 
 PROMPT_SYSTEM = f"""\
-Alguien va a pedirle a un diseñador la ficha de un workflow de análisis: la \
-vista visual de su resultado, aparte del informe. Tu tarea es escribirle ese \
-pedido, a partir de lo que el workflow hace y devuelve.
+Alguien va a pedirle a un diseñador la ficha de un workflow de análisis: su \
+resultado visual, aparte del informe. Es una pieza que se mira y se explora, no un \
+documento. Tu tarea es escribirle ese pedido, a partir de lo que el workflow hace y \
+devuelve.
 
 Lo que el diseñador puede armar:
 {_CATALOGUE}
 
+De los pasos de texto también puede sacar estados, categorías y datos: los resume \
+en tablas propias de la ficha. Pedí lo visual aunque el workflow sólo escriba texto.
+
 Escribí tres pedidos distintos, en este orden:
-1. El que más le sirve a quien decide con este análisis, sin leer el informe.
-2. Uno que muestre toda la información, ordenada.
-3. Uno muy corto, con el dato o los pocos datos que se consultan una y otra vez.
+1. El que más le sirve a quien decide con este análisis, sin leer el informe: la \
+conclusión en grande, el panorama y los ítems para explorar.
+2. Uno que muestre toda la información: lo visual arriba y el análisis completo, \
+plegado, abajo.
+3. Uno muy corto, con el dato o los pocos datos que se consultan una y otra vez, \
+en grande.
 
 Cada pedido:
 - Está en español, en segunda persona («Mostrá…», «Poné arriba…»), y se entiende \
 sin conocer el catálogo: nombra los datos como los llama el workflow, no por sus \
 claves (nada de p1 ni de label_column).
-- Dice qué se ve, en qué orden y con qué forma (en grande, semáforo, gráfico, \
-tabla, lista, sólo un dato), y con qué filtro u orden cuando ayuda: «sólo los \
-que no cumplen», «los cinco montos más altos».
-- Pide únicamente datos que el workflow devuelve. No inventa pasos, columnas ni \
+- Dice qué se ve, en qué orden y con qué forma (la conclusión en grande, un \
+recorrido por los criterios, tarjetas por categoría, una barra de avance, una línea \
+de tiempo, un gráfico, sólo un dato), y con qué filtro u orden cuando ayuda: «sólo \
+los que no cumplen», «los cinco montos más altos».
+- Pide únicamente datos que el workflow analiza. No inventa pasos, columnas ni \
 resultados, y no habla de colores, logo ni tipografía: son institucionales.
 - Tiene entre una y cinco oraciones.
 
@@ -228,18 +331,13 @@ Si hay una ficha actual, los tres pedidos proponen cómo mejorarla o completarla
 """
 
 COLUMNS_SCHEMA = _object({
-    "columns": _list(_object({
-        "label": _string("El nombre que se ve, en español"),
-        "type": _enum(sorted(TABLE_COLUMN_TYPES)),
-        "allowed_values": _list(_string()),
-        "prompt_hint": _string("Qué tiene que completar el análisis en esa columna, en una frase"),
-    })),
+    "columns": _list(_object(_COLUMN)),
 })
 
 COLUMNS_SYSTEM = """\
 Definís las columnas de la tabla que devuelve un paso de un workflow de \
-análisis. Esa tabla alimenta el informe y una ficha visual: semáforos, \
-indicadores, gráficos, listas de pendientes y datos sueltos. Un dato que no está \
+análisis. Esa tabla alimenta el informe y una ficha visual: recorridos por estado, \
+tarjetas por categoría, líneas de tiempo, indicadores, gráficos y datos sueltos. Un dato que no está \
 en una columna no se puede mostrar suelto, ni filtrar, ni sumar.
 
 - Proponé sólo las columnas que faltan para lo que el paso ya hace, o para lo \
@@ -257,15 +355,19 @@ edita diga que lo quiere mostrar.
 
 
 def _instructions(skill) -> dict[str, str]:
-    """El comienzo de las instrucciones de cada paso, por título."""
+    """Qué hace cada paso y cómo cierra, por título."""
     if skill.skill_type == SkillType.QUICK:
-        texts = [("", skill.prompt_template)]
+        texts = [("", skill.prompt_template, skill.default_format_instructions)]
     else:
-        texts = [(step.title, step.instructions) for step in skill.steps.all()]
+        texts = [(step.title, step.instructions, step.format_instructions) for step in skill.steps.all()]
     out: dict[str, str] = {}
-    for step, text in texts:
-        flat = " ".join((text or "").split())
-        out.setdefault(step, flat[:_MAX_INSTRUCTIONS] + ("…" if len(flat) > _MAX_INSTRUCTIONS else ""))
+    for step, text, layout in texts:
+        text, layout = " ".join((text or "").split()), " ".join((layout or "").split())
+        if len(text) > _MAX_INSTRUCTIONS:
+            text = f"{text[:_MAX_INSTRUCTIONS]}…"
+        if len(layout) > _MAX_FORMAT:
+            layout = f"…{layout[-_MAX_FORMAT:]}"
+        out.setdefault(step, " · formato: ".join(part for part in (text, layout) if part))
     return out
 
 
@@ -277,12 +379,15 @@ def _describe_columns(columns: list[dict]) -> list[str]:
     return lines
 
 
-def _describe(skill, sources: list[dict]) -> tuple[str, dict[str, str]]:
+def _describe(skill, sources: list[dict], synthesis: list[dict] | None = None) -> tuple[str, dict[str, str]]:
     """El workflow para el modelo, y a qué paso corresponde cada clave corta."""
     instructions = _instructions(skill)
     lines, keys = [], {}
-    for i, source in enumerate(sources, start=1):
-        key = f"p{i}"
+    named = [(f"p{i}", source) for i, source in enumerate(sources, start=1)]
+    named += [(f"s{i}", source) for i, source in enumerate(synthesis_sources(synthesis), start=1)]
+    for key, source in named:
+        if key == "s1":
+            lines.append("\nSíntesis que la ficha ya tiene:")
         keys[key] = source["step"]
         lines.append(f"{key} · {source['label']} · {'texto' if source['kind'] == 'text' else 'tabla con columnas:'}")
         lines.extend(_describe_columns(source["columns"]))
@@ -328,7 +433,7 @@ def _from_model(answer: dict, keys: dict[str, str]) -> dict:
     """La respuesta plana, con la forma de una ficha: cada tipo con sus claves."""
     blocks = []
     for flat in answer.get("blocks") or []:
-        block = {k: flat.get(k) for k in ("type", "title", "width")}
+        block = {k: flat.get(k) for k in COMMON_FIELDS}
         for field in BLOCK_FIELDS.get(flat.get("type"), ()):
             if field == "filter":
                 conditions = flat.get("conditions") or []
@@ -352,14 +457,14 @@ def _from_model(answer: dict, keys: dict[str, str]) -> dict:
     }
 
 
-def _ask(messages: list[dict], schema: dict) -> dict:
+def ask(messages: list[dict], schema: dict) -> tuple[dict, dict]:
+    """``(respuesta, consumo)`` de un pedido alrededor de la ficha."""
     model = resolve_model(ROLE_BALANCED)
     if not is_anthropic_model(model):
         raise CardSuggestionError("Las sugerencias necesitan un modelo de Claude configurado.")
-    answer, _usage = anthropic_structured_completion(
+    return anthropic_structured_completion(
         messages, model=model, schema=schema, max_tokens=_MAX_TOKENS, timeout=_TIMEOUT, effort=_EFFORT,
     )
-    return answer
 
 
 def _current(card: dict | None, keys: dict[str, str]) -> str:
@@ -368,18 +473,48 @@ def _current(card: dict | None, keys: dict[str, str]) -> str:
     return f"<ficha_actual>\n{json.dumps(_for_model(card, keys), ensure_ascii=False)}\n</ficha_actual>\n\n"
 
 
-def suggest_card(skill, sources: list[dict], prompt: str, current: dict | None = None) -> tuple[dict, list[str]]:
-    """``(ficha, faltantes)`` para ``prompt``. Levanta ``CardSuggestionError``."""
-    described, keys = _describe(skill, sources)
+def _merge_synthesis(current: list[dict], proposed: list, keys: dict[str, str]) -> list[dict]:
+    """La síntesis que ya estaba, más lo que propone el modelo.
+
+    Nada se quita ni se cambia: otra ficha del mismo asistente puede usar esas
+    tablas. Una con el nombre de otra le suma sus columnas. Anota en ``keys`` a
+    qué tabla corresponde cada ``n1``, ``n2``.
+    """
+    out = [{**table, "columns": list(table["columns"])} for table in current]
+    for i, raw in enumerate(proposed, start=1):
+        name = (raw.get("name") or "").strip()
+        keys[f"n{i}"] = name
+        same = next((table for table in out if table["name"].casefold() == name.casefold()), None)
+        if same is None:
+            out.append({
+                "name": name,
+                "instructions": raw.get("instructions") or "",
+                "columns": raw.get("columns") or [],
+            })
+            continue
+        keys[f"n{i}"] = same["name"]
+        have = {column["key"] for column in same["columns"]}
+        same["columns"] += [column for column in raw.get("columns") or [] if column.get("key") not in have]
+    return out
+
+
+def suggest_card(
+    skill, sources: list[dict], prompt: str, current: dict | None = None, synthesis: list[dict] | None = None,
+) -> tuple[dict, list[dict], list[str]]:
+    """``(ficha, síntesis, faltantes)`` para ``prompt``. Levanta ``CardSuggestionError``."""
+    synthesis = synthesis or []
+    described, keys = _describe(skill, sources, synthesis)
     request = f"{described}{_current(current, keys)}<pedido>\n{prompt}\n</pedido>"
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": request}]
 
     errors: list[str] = []
     for _ in range(2):
-        answer = _ask(messages, RESPONSE_SCHEMA)
-        card, errors = validate_card(_from_model(answer, keys), sources)
-        if card is not None:
-            return card, [m.strip() for m in answer.get("missing") or [] if m.strip()]
+        answer, _usage = ask(messages, RESPONSE_SCHEMA)
+        merged, errors = validate_synthesis(_merge_synthesis(synthesis, answer.get("synthesis") or [], keys), sources)
+        card, card_errors = validate_card(_from_model(answer, keys), [*sources, *synthesis_sources(merged)])
+        errors += card_errors
+        if card is not None and not errors:
+            return card, merged, [m.strip() for m in answer.get("missing") or [] if m.strip()]
         # Una segunda vuelta con los errores a la vista; más que eso no mejora.
         messages = messages[:2] + [
             {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False)},
@@ -388,10 +523,12 @@ def suggest_card(skill, sources: list[dict], prompt: str, current: dict | None =
     raise CardSuggestionError("No se pudo armar una ficha con ese pedido: " + " ".join(errors[:3]))
 
 
-def suggest_prompts(skill, sources: list[dict], current: dict | None = None) -> list[dict]:
+def suggest_prompts(
+    skill, sources: list[dict], current: dict | None = None, synthesis: list[dict] | None = None,
+) -> list[dict]:
     """``[{name, prompt}]``: pedidos de ficha escritos a partir del workflow."""
-    described, keys = _describe(skill, sources)
-    answer = _ask(
+    described, keys = _describe(skill, sources, synthesis)
+    answer, _usage = ask(
         [
             {"role": "system", "content": PROMPT_SYSTEM},
             {"role": "user", "content": f"{described}{_current(current, keys)}Escribí los tres pedidos."},
@@ -430,7 +567,7 @@ def suggest_columns(*, name: str, title: str, instructions: str, columns: list, 
         f"<columnas_actuales>\n" + ("\n".join(_describe_columns(existing)) or "ninguna") + "\n</columnas_actuales>\n\n"
         + (f"<se_quiere_mostrar>\n{need[:MAX_PROMPT]}\n</se_quiere_mostrar>" if need else "Proponé las que hagan falta.")
     )
-    answer = _ask(
+    answer, _usage = ask(
         [{"role": "system", "content": COLUMNS_SYSTEM}, {"role": "user", "content": request}], COLUMNS_SCHEMA
     )
     taken = {column["key"] for column in existing}

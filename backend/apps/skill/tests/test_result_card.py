@@ -4,6 +4,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from rest_framework.test import APITestCase
 
+from apps.project.models import Project
 from apps.skill import result_card_prompt
 from apps.skill.models import ExecutionStatus, Skill, SkillExecution, SkillScope, SkillStep, SkillType
 from apps.skill.result_card import (
@@ -47,8 +48,8 @@ def _one(*blocks, name="Ficha"):
     return {"name": name, "title": "Ficha", "subtitle": "", "blocks": list(blocks)}
 
 
-def _card(*blocks):
-    return {"version": 2, "cards": [_one(*blocks)]}
+def _card(*blocks, **extra):
+    return {"version": 2, "cards": [_one(*blocks)], **extra}
 
 
 def _v1(*blocks):
@@ -62,10 +63,33 @@ def _where(column, op, value="", *more, match="todas"):
 
 
 SEMAFORO = {
-    "type": "semaforo", "title": "Criterios", "width": "completo", "step": "Criterios",
+    "type": "semaforo", "title": "Criterios", "width": "completo", "icon": "", "step": "Criterios",
     "filter": None, "sort": None, "max_rows": 0, "label_column": "criterio", "value_column": "resultado", "detail_column": "",
     "tones": [{"value": "Cumple", "tone": "ok"}, {"value": "No cumple", "tone": "critico"}],
 }
+
+
+RECORRIDO = {
+    "type": "recorrido", "title": "Riesgos", "step": "Riesgos", "label_column": "riesgo", "value_column": "nivel",
+    "detail_column": "porque", "missing_column": "falta", "group_column": "",
+    "tones": [{"value": "Alto", "tone": "critico"}, {"value": "Bajo", "tone": "ok"}],
+}
+
+
+def _digest(**extra):
+    """Una tabla de la síntesis: lo que la ficha lee de un paso que sólo escribió texto."""
+    return {
+        "name": "Riesgos",
+        "instructions": "Una fila por riesgo.",
+        "columns": [
+            {"key": "riesgo", "label": "Riesgo", "type": "text", "prompt_hint": "En pocas palabras"},
+            {"key": "nivel", "label": "Nivel", "type": "enum", "allowed_values": ["Alto", "Bajo", "Falta información"]},
+            {"key": "porque", "label": "Por qué", "type": "text"},
+            {"key": "falta", "label": "Qué falta", "type": "text"},
+            {"key": "monto", "label": "Monto", "type": "number"},
+        ],
+        **extra,
+    }
 
 
 class ResultCardTestCase(APITestCase):
@@ -181,6 +205,56 @@ class ResultCardTestCase(APITestCase):
         self.skill.steps.filter(title="Contexto").update(format_instructions="## Antecedentes\ntexto\n### **Riesgos** ##")
         self.assertEqual(sources_of(self.skill)[0]["headings"], ["Antecedentes", "Riesgos"])
 
+    def test_visual_blocks_need_columns_that_can_be_drawn(self):
+        table = {"step": "Criterios", "title": "x"}
+        for block, error in (
+            ({"type": "recorrido", "label_column": "criterio"}, "value_column: falta elegir la columna"),
+            ({"type": "matriz", "label_column": "criterio", "value_column": "resultado"}, "group_column: falta elegir"),
+            ({"type": "linea", "label_column": "criterio", "date_column": "monto"}, "«monto» no es una columna de fechas"),
+            ({"type": "avance"}, "value_column: falta elegir la columna"),
+            ({"type": "avance", "value_column": "resultado", "icon": "cohete"}, ".icon: tiene que ser agua"),
+        ):
+            self.assertIn(error, self._errors({**table, **block}))
+        blocks = self._ok(
+            {**table, "type": "tarjetas", "label_column": "criterio", "icon": "bosque"},
+            {**table, "type": "linea", "label_column": "criterio", "date_column": "vence"},
+            {**table, "type": "avance", "value_column": "resultado", "tones": [{"value": "Cumple", "tone": "ok"}]},
+        )
+        self.assertEqual((blocks[0]["icon"], blocks[0]["group_column"], blocks[0]["max_rows"]), ("bosque", "", 0))
+
+    def test_a_flag_comes_from_the_operation_or_from_a_column(self):
+        flag = {"type": "bandera", "title": "País", "width": "tercio", "icon": ""}
+        own, listed = self._ok(flag, {**flag, "step": "Criterios", "value_column": "criterio"})
+        self.assertEqual(own, {**flag, "step": "", "filter": None, "value_column": ""})
+        self.assertEqual((listed["step"], listed["value_column"]), ("Criterios", "criterio"))
+        # Con un paso elegido, la columna no se supone.
+        self.assertIn("value_column: falta elegir la columna", self._errors({**flag, "step": "Criterios"}))
+        self.assertIn("falta elegir el paso", self._errors({**flag, "value_column": "criterio"}))
+        self.assertIn("no devuelve una tabla", self._errors({**flag, "step": "Contexto", "value_column": "criterio"}))
+
+    def test_the_synthesis_is_one_more_table_for_the_blocks(self):
+        response = self._put(_card(RECORRIDO, synthesis=[_digest()]))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["card"]["synthesis"][0]["columns"][0]["prompt_hint"], "En pocas palabras")
+        # Los pasos siguen siendo los del workflow: la síntesis viaja con la ficha.
+        self.assertEqual([s["step"] for s in response.data["sources"]], ["Contexto", "Criterios"])
+
+        self.assertIn("no tiene un paso «Riesgos»", self._errors(RECORRIDO))
+        for synthesis, error in (
+            ([_digest(name="contexto")], "ya hay un paso o una síntesis «contexto»"),
+            ([_digest(), _digest()], "ya hay un paso o una síntesis «Riesgos»"),
+            ([_digest(name=" ")], "synthesis[0].name: falta el nombre"),
+            ([_digest(columns=[])], "synthesis[0].columns"),
+            ([_digest(columns=[{"key": f"c{i}"} for i in range(13)])], "hasta 12 columnas"),
+            ([_digest(prompt="x")], "tiene que ser {name, instructions, columns}"),
+            ([_digest(name=str(i)) for i in range(5)], "hasta 4 tablas"),
+            ("x", "lista de hasta 4 tablas"),
+            ([3], "synthesis[0]"),
+        ):
+            card, errors = validate_result_card(_card(SEMAFORO, synthesis=synthesis), sources_of(self.skill))
+            self.assertIsNone(card)
+            self.assertIn(error, " ".join(errors))
+
     def test_several_cards_with_different_names(self):
         two = {"version": 2, "cards": [_one(SEMAFORO, name="Ejecutiva"), _one(SEMAFORO, name="Completa")]}
         response = self._put(two)
@@ -193,7 +267,7 @@ class ResultCardTestCase(APITestCase):
         self.assertIn("hasta 6 fichas", str(self._put({"version": 2, "cards": [_one(SEMAFORO, name=str(i)) for i in range(7)]}).data))
 
     def test_a_card_saved_before_still_works(self):
-        old = {k: v for k, v in SEMAFORO.items() if k not in ("sort", "max_rows")}
+        old = {k: v for k, v in SEMAFORO.items() if k not in ("sort", "max_rows", "icon")}
         Skill.objects.filter(pk=self.skill.pk).update(
             result_card=_v1({**old, "filter": {"column": "resultado", "value": "No cumple"}}, {**old, "filter": None})
         )
@@ -201,9 +275,11 @@ class ResultCardTestCase(APITestCase):
         card = self.client.get(self.url).data["card"]
         filtered, plain = card["cards"][0]["blocks"]
         self.assertEqual(filtered["filter"], _where("resultado", "igual", "No cumple"))
-        self.assertEqual(plain, SEMAFORO)
-        # Lo que se lee se puede volver a guardar tal cual, y también lo viejo.
-        self.assertEqual(self._put(card).data["card"], card)
+        self.assertEqual({**plain, "icon": ""}, SEMAFORO)
+        # Lo que se lee se puede volver a guardar, completando lo que después se sumó, y también lo viejo.
+        saved = self._put(card).data["card"]
+        self.assertEqual(saved["cards"][0]["blocks"], [{**filtered, "icon": ""}, SEMAFORO])
+        self.assertEqual(saved["synthesis"], [])
         self.assertEqual(self._put(_v1(old)).data["card"]["cards"][0]["blocks"], [SEMAFORO])
         self.assertIsNone(upgrade_card(None))
 
@@ -303,6 +379,16 @@ class ResultCardTestCase(APITestCase):
         rows = listed["results"] if isinstance(listed, dict) else listed
         self.assertEqual(len(rows), 1)
         self.assertNotIn("result_card", rows[0])
+        self.assertNotIn("context_country", rows[0])
+
+    def test_the_execution_says_the_country_of_its_operation(self):
+        project = Project.objects.create(name="Agua", owner=self.superadmin, context_notes={"pais": " Perú "})
+        run = {"skill": self.skill, "owner": self.superadmin, "status": ExecutionStatus.COMPLETED}
+        with_country = SkillExecution.objects.create(**run, project=project)
+        without = SkillExecution.objects.create(**run)
+        self.client.force_authenticate(self.superadmin)
+        seen = [self.client.get(f"/api/skills/executions/{e.pk}/").data["context_country"] for e in (with_country, without)]
+        self.assertEqual(seen, ["Perú", ""])
 
 
 def _flat(**fields):
@@ -320,6 +406,32 @@ class SuggestCardTestCase(APITestCase):
         self.skill = _workflow()
         self.client.force_authenticate(self.superadmin)
 
+    def test_a_workflow_that_only_writes_gets_tables_of_its_own(self):
+        """Sin una tabla no hay nada que dibujar: la propuesta trae la síntesis que hace falta."""
+        block = _flat(**{**RECORRIDO, "step": "n1", "icon": "alerta"})
+        answer = self._answer(block, synthesis=[_digest()])
+        response, call = self._suggest(answer)
+        self.assertEqual(response.status_code, 200, response.data)
+        proposed = response.data["card"]["blocks"][0]
+        self.assertEqual((proposed["step"], proposed["icon"]), ("Riesgos", "alerta"))
+        self.assertEqual([t["name"] for t in response.data["synthesis"]], ["Riesgos"])
+        self.assertIn("La síntesis: tablas propias de la ficha", call.call_args.args[0][0]["content"])
+
+        # La que ya está no se pierde: otra ficha la puede estar usando.
+        saved = response.data["synthesis"]
+        extra = {"key": "plazo", "label": "Plazo", "type": "date", "allowed_values": [], "prompt_hint": ""}
+        more = [_digest(name="riesgos", columns=[extra, saved[0]["columns"][0]]), _digest(name="Datos")]
+        response, call = self._suggest(
+            self._answer(block, _flat(type="avance", step="s1", value_column="nivel"), synthesis=more), synthesis=saved,
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([t["name"] for t in response.data["synthesis"]], ["Riesgos", "Datos"])
+        self.assertEqual([c["key"] for c in response.data["synthesis"][0]["columns"]][-2:], ["monto", "plazo"])
+        self.assertIn("s1 · Riesgos · tabla", call.call_args.args[0][1]["content"])
+
+        response, call = self._suggest(answer, synthesis=[{"name": ""}])
+        self.assertEqual((response.status_code, call.call_count), (400, 0))
+
     def _suggest(self, *answers, **payload):
         with patch.object(result_card_prompt, "resolve_model", return_value="claude-x"), patch.object(
             result_card_prompt, "anthropic_structured_completion", side_effect=answers
@@ -329,8 +441,11 @@ class SuggestCardTestCase(APITestCase):
             )
         return response, call
 
-    def _answer(self, *blocks, missing=()):
-        return ({"name": "Ejecutiva", "title": "Ficha", "subtitle": "", "blocks": list(blocks), "missing": list(missing)}, {})
+    def _answer(self, *blocks, missing=(), synthesis=()):
+        return ({
+            "synthesis": list(synthesis), "name": "Ejecutiva", "title": "Ficha", "subtitle": "",
+            "blocks": list(blocks), "missing": list(missing),
+        }, {})
 
     def test_proposes_without_saving(self):
         block = _flat(
@@ -467,3 +582,143 @@ class SuggestCardTestCase(APITestCase):
     def test_needs_a_prompt(self):
         response, call = self._suggest(prompt="  ")
         self.assertEqual((response.status_code, call.call_count), (400, 0))
+
+
+INFORME = """## Riesgos
+
+La obra tiene un **riesgo alto de inundación**, porque el predio está sobre el valle del río.[[c:0]]
+
+El ruido es bajo. No se informa el monto del seguro."""
+
+
+class SynthesisTestCase(APITestCase):
+    """La síntesis: lo que los pasos ya escribieron, digerido en las tablas de la ficha."""
+
+    def setUp(self):
+        self.superadmin = make_superadmin()
+        self.skill = _workflow()
+        card, errors = validate_result_card(_card(RECORRIDO, synthesis=[_digest()]), sources_of(self.skill))
+        self.assertEqual(errors, [])
+        self.skill.result_card = card
+        self.skill.save()
+        self.execution = SkillExecution.objects.create(
+            skill=self.skill, owner=self.superadmin, status=ExecutionStatus.COMPLETED,
+            output_structured={"steps": [
+                {"title": "Contexto", "content": INFORME},
+                {"title": "Criterios", "output_mode": "table", "table": {
+                    "columns": ["criterio", "resultado"], "column_schema": TABLE["columns"],
+                    "rows": [{"criterio": "Consulta", "resultado": "Cumple"}],
+                }},
+            ]},
+        )
+        self.url = f"/api/skills/executions/{self.execution.pk}/synthesis/"
+        self.client.force_authenticate(self.superadmin)
+
+    @staticmethod
+    def _row(section="s1", quote="", **cells):
+        return {"section": section, "quote": quote, "cells": [{"column": k, "value": v} for k, v in cells.items()]}
+
+    def _digest_with(self, *rows, error=None, body=None):
+        answer = error or ({"tables": [{"table": "t1", "rows": list(rows)}]}, {"total_tokens": 9})
+        with patch.object(result_card_prompt, "resolve_model", return_value="claude-x"), patch.object(
+            result_card_prompt, "anthropic_structured_completion", side_effect=[answer]
+        ) as call:
+            return self.client.post(self.url, body or {}, format="json"), call
+
+    def _detail(self):
+        return self.client.get(f"/api/skills/executions/{self.execution.pk}/").data
+
+    def test_keeps_only_what_the_analysis_says(self):
+        self.assertEqual(self._detail()["synthesis_state"], "missing")
+        response, call = self._digest_with(
+            self._row(quote="riesgo alto de inundación, porque el predio está", riesgo="Inundación", nivel="alto", monto="1200.50"),
+            self._row(quote="La obra no tiene ningún riesgo", riesgo="Ruido", nivel="Catastrófico", monto="mucho"),
+            self._row(section="s9", quote="El ruido es bajo.", riesgo="Otro", nivel="Bajo"),
+            self._row(riesgo=" ", inventada="x"),
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        table = response.data["synthesis"]["tables"][0]
+        self.assertEqual([r["riesgo"] for r in table["table"]["rows"]], ["Inundación", "Ruido", "Otro"])
+        first, second, _ = table["table"]["rows"]
+        self.assertEqual((first["nivel"], first["monto"]), ("Alto", 1200.5))
+        # Fuera de los valores admitidos no se adivina: queda vacío.
+        self.assertEqual((second["nivel"], second["monto"]), ("", ""))
+        self.assertEqual(table["origins"], [
+            {"step": "Contexto", "quote": "riesgo alto de inundación, porque el predio está"},
+            {"step": "Contexto", "quote": ""},
+            None,
+        ])
+        sent = call.call_args.args[0][1]["content"]
+        self.assertIn("valle del río.\n", sent)
+        self.assertNotIn("[[c:", sent)
+        self.assertIn("- Criterio: Consulta | Resultado: Cumple", sent)
+        self.assertIn("nivel (Nivel) · enum · valores: Alto | Bajo | Falta información", sent)
+
+    def test_it_is_saved_next_to_the_steps_and_ages_with_the_card(self):
+        steps = self.execution.output_structured["steps"]
+        self._digest_with(self._row(riesgo="Inundación", nivel="Alto"))
+        self.execution.refresh_from_db()
+        self.assertEqual(self.execution.output_structured["steps"], steps)
+        self.assertEqual(self.execution.metadata["synthesis_usage"], {"total_tokens": 9})
+        self.assertEqual(self._detail()["synthesis_state"], "ready")
+        self.skill.result_card["synthesis"][0]["instructions"] = "Sólo los altos."
+        self.skill.save()
+        self.assertEqual(self._detail()["synthesis_state"], "stale")
+        self.skill.result_card = _card(SEMAFORO)
+        self.skill.save()
+        self.assertEqual(self._detail()["synthesis_state"], "")
+        self.assertEqual(self._digest_with()[0].status_code, 409)
+
+    def test_the_editor_tries_a_draft_without_saving(self):
+        response, _ = self._digest_with(self._row(riesgo="Inundación"), body={"synthesis": [_digest(name="Otra")]})
+        self.assertEqual(response.data["synthesis"]["tables"][0]["name"], "Otra")
+        self.execution.refresh_from_db()
+        self.assertNotIn("synthesis", self.execution.output_structured)
+        for body in ({"synthesis": []}, {"synthesis": [{"name": "x"}]}):
+            response, call = self._digest_with(body=body)
+            self.assertEqual((response.status_code, call.call_count), (400, 0))
+
+    def test_failures_are_said_and_change_nothing(self):
+        self.assertEqual(self._digest_with(error=RuntimeError("sin red"))[0].status_code, 502)
+        self.execution.output_structured = {"steps": [{"title": "Contexto", "content": " "}]}
+        self.execution.save()
+        response, call = self._digest_with()
+        self.assertEqual((response.status_code, call.call_count), (422, 0))
+        self.execution.status = ExecutionStatus.RUNNING
+        self.execution.save()
+        self.assertEqual(self._digest_with()[0].status_code, 409)
+
+    def test_who_can(self):
+        member = User.objects.create_user(email="m@a.org", password="x")
+        self.client.force_authenticate(member)
+        self.assertIn(self._digest_with()[0].status_code, (403, 404))
+
+    def test_a_run_ends_with_its_synthesis_and_never_fails_because_of_it(self):
+        from apps.skill import services
+
+        def run(answer):
+            execution = SkillExecution.objects.create(skill=self.skill, owner=self.superadmin)
+
+            def write(execution, _documents):
+                execution.output_structured = {"steps": [{"title": "Contexto", "content": INFORME}]}
+                execution.save(update_fields=["output_structured"])
+
+            with patch.object(services, "resolve_documents") as documents, patch.object(
+                services, "build_document_snapshot", return_value=[]
+            ), patch.object(services, "build_run_manifest", return_value={}), patch.object(
+                services, "_run_copilot", side_effect=write
+            ), patch.object(result_card_prompt, "resolve_model", return_value="claude-x"), patch.object(
+                result_card_prompt, "anthropic_structured_completion", side_effect=[answer]
+            ):
+                documents.return_value.exists.return_value = True
+                services.execute_skill(execution)
+            execution.refresh_from_db()
+            return execution
+
+        done = run(({"tables": [{"table": "t1", "rows": [self._row(riesgo="Inundación")]}]}, {}))
+        self.assertEqual(done.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(done.output_structured["synthesis"]["tables"][0]["table"]["rows"][0]["riesgo"], "Inundación")
+        with self.assertLogs("apps.skill.card_synthesis", "ERROR"):
+            failed = run(RuntimeError("sin red"))
+        self.assertEqual((failed.status, failed.error_message), (ExecutionStatus.COMPLETED, ""))
+        self.assertNotIn("synthesis", failed.output_structured)

@@ -3,9 +3,14 @@ Las fichas de un asistente: su resultado visual, aparte del informe.
 
 Un asistente puede tener varias («Ejecutiva», «Completa»). Cada una es una
 plantilla de bloques, y todas juntas viven en ``Skill.result_card``.
-No produce contenido ni vuelve a llamar al modelo: cada bloque apunta a un paso
-del workflow —o al resultado de una skill rápida— y muestra lo que la corrida ya
-trae. Por eso rediseñarla cambia también cómo se ven las corridas anteriores.
+Cada bloque apunta a un paso del workflow —o al resultado de una skill rápida— y
+muestra lo que la corrida ya trae. Por eso rediseñarla cambia también cómo se ven
+las corridas anteriores.
+
+Un workflow que sólo escribe texto no tiene qué dibujar. Para eso la ficha lleva
+su **síntesis**: tablas que digieren lo que los pasos ya escribieron. No es un
+paso ni sale en el informe, y un bloque la usa como a cualquier otra tabla. Acá
+está su definición; la arma ``apps.skill.card_synthesis``.
 
 El back la guarda y la valida; el dibujo es del front (``lib/ficha.ts``). Los
 colores no están en la plantilla: salen de los tonos y de la institución.
@@ -21,7 +26,7 @@ import re
 from datetime import date
 
 from apps.skill.models import ExecutionOutputMode, SkillStepType, SkillType
-from apps.skill.table_schema import schema_has_columns
+from apps.skill.table_schema import TableSchemaError, normalize_table_schema, schema_has_columns
 from apps.user.institution_config import TONES
 
 CARD_VERSION = 2
@@ -34,6 +39,9 @@ MAX_TITLE = 160
 MAX_TEXT = 2000
 MAX_TONES = 40
 MAX_ROWS = 100
+MAX_SYNTHESIS = 4
+MAX_SYNTHESIS_COLUMNS = 12
+MAX_SYNTHESIS_NAME = 60
 
 WIDTHS = ("completo", "medio", "tercio")
 MEASURES = ("filas", "suma", "promedio")
@@ -45,13 +53,27 @@ ORDERS = ("asc", "desc")
 COMPARISONS = ("mayor", "menor", "desde", "hasta")
 PRESENCE = ("con_dato", "sin_dato")
 OPERATORS = ("igual", "distinto", "contiene", *COMPARISONS, *PRESENCE)
+# El dibujo de cada uno es del front (``components/ficha/iconos.ts``).
+ICONS = (
+    "", "agua", "alerta", "balanza", "bosque", "calendario", "clima", "dinero", "documento", "edificio", "energia",
+    "escudo", "idea", "industria", "lista", "mapa", "meta", "personas", "salud", "transporte",
+)
 
-# Qué claves lleva cada tipo, además de ``type``, ``title`` y ``width``.
+# Qué claves lleva cada tipo, además de ``type``, ``title``, ``width`` e ``icon``.
+_ITEM = ("step", "filter", "sort", "max_rows", "label_column", "value_column", "detail_column")
 BLOCK_FIELDS: dict[str, tuple[str, ...]] = {
+    # Los que se exploran: cada fila es un ítem que se abre.
+    "recorrido": (*_ITEM, "missing_column", "group_column", "tones"),
+    "tarjetas": (*_ITEM, "missing_column", "group_column", "tones"),
+    "matriz": ("step", "filter", "label_column", "group_column", "value_column", "detail_column", "tones"),
+    "linea": ("step", "filter", "max_rows", "label_column", "date_column", "value_column", "detail_column", "tones"),
+    "avance": ("step", "filter", "value_column", "tones"),
     "veredicto": ("step", "filter", "sort", "value_column", "detail_column", "tones"),
     "dato": ("step", "filter", "sort", "columns"),
+    # Sin paso ni columna, el país es el de la operación.
+    "bandera": ("step", "filter", "value_column"),
     "indicador": ("step", "filter", "measure", "column", "unit"),
-    "semaforo": ("step", "filter", "sort", "max_rows", "label_column", "value_column", "detail_column", "tones"),
+    "semaforo": (*_ITEM, "tones"),
     "grafico": ("step", "filter", "max_rows", "chart", "group_column", "measure", "column"),
     "tabla": ("step", "filter", "sort", "max_rows", "columns"),
     "lista": ("step", "filter", "sort", "max_rows", "label_column", "text_column"),
@@ -61,14 +83,20 @@ BLOCK_FIELDS: dict[str, tuple[str, ...]] = {
     "nota": ("text",),
     "seccion": ("text",),
 }
-TABLE_BLOCKS = ("veredicto", "dato", "indicador", "semaforo", "grafico", "tabla", "lista")
+TABLE_BLOCKS = tuple(kind for kind, fields in BLOCK_FIELDS.items() if "filter" in fields)
 REQUIRED_COLUMNS = {
+    "recorrido": ("label_column", "value_column"),
+    "tarjetas": ("label_column",),
+    "matriz": ("label_column", "group_column", "value_column"),
+    "linea": ("label_column", "date_column"),
+    "avance": ("value_column",),
     "veredicto": ("value_column",),
+    "bandera": ("value_column",),
     "semaforo": ("label_column", "value_column"),
     "grafico": ("group_column",),
     "lista": ("label_column", "text_column"),
 }
-COMMON_FIELDS = ("type", "title", "width")
+COMMON_FIELDS = ("type", "title", "width", "icon")
 CARD_FIELDS = ("name", "title", "subtitle", "blocks")
 
 # Con qué se completa una clave que se agregó al catálogo después de guardar.
@@ -138,6 +166,17 @@ def sources_of(skill) -> list[dict]:
             _source(step.title, step.title, mode, step.table_schema, step.format_instructions, step.instructions)
         )
     return sources
+
+
+def synthesis_sources(synthesis) -> list[dict]:
+    """Las tablas de la síntesis, con la misma forma que un paso que devuelve una tabla."""
+    return [
+        {
+            "step": table["name"], "label": table["name"], "kind": "table",
+            "columns": _columns(table), "headings": [], "synthesis": True,
+        }
+        for table in synthesis or []
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +284,7 @@ def _choice(value, options: tuple, path: str, errors: list[str]) -> str:
     if value in (None, ""):
         return options[0]
     if value not in options:
-        errors.append(f"{path}: tiene que ser {', '.join(options)}.")
+        errors.append(f"{path}: tiene que ser {', '.join(o for o in options if o)}.")
         return options[0]
     return value
 
@@ -266,7 +305,10 @@ def _block(raw, path: str, sources: dict[str, dict], errors: list[str]) -> dict 
         "type": kind,
         "title": _short(raw.get("title"), f"{path}.title", MAX_TITLE, errors),
         "width": _choice(raw.get("width"), WIDTHS, f"{path}.width", errors),
+        "icon": _choice(raw.get("icon"), ICONS, f"{path}.icon", errors),
     }
+    if kind == "bandera" and not _text(raw.get("step")) and not _text(raw.get("value_column")):
+        return {**out, "step": "", "filter": None, "value_column": ""}
     columns: dict[str, dict] = {}
     if "step" in fields:
         step = raw.get("step") if isinstance(raw.get("step"), str) else ""
@@ -289,7 +331,8 @@ def _block(raw, path: str, sources: dict[str, dict], errors: list[str]) -> dict 
         out["filter"] = _filter(raw.get("filter"), f"{path}.filter", columns, errors)
     if "sort" in fields:
         out["sort"] = _sort(raw.get("sort"), f"{path}.sort", columns, errors)
-    for key in ("label_column", "value_column", "detail_column", "text_column", "group_column", "column"):
+    for key in ("label_column", "value_column", "detail_column", "missing_column", "text_column", "group_column",
+                "date_column", "column"):
         if key not in fields:
             continue
         out[key] = _text(raw.get(key))
@@ -297,6 +340,8 @@ def _block(raw, path: str, sources: dict[str, dict], errors: list[str]) -> dict 
             errors.append(f"{path}.{key}: «{out[key]}» no es una columna de esa tabla.")
         elif not out[key] and key in REQUIRED_COLUMNS.get(kind, ()):
             errors.append(f"{path}.{key}: falta elegir la columna.")
+        elif key == "date_column" and columns[out[key]]["type"] != "date":
+            errors.append(f"{path}.{key}: «{out[key]}» no es una columna de fechas.")
     if "measure" in fields:
         out["measure"] = _choice(raw.get("measure"), MEASURES, f"{path}.measure", errors)
         if out["measure"] == "filas":
@@ -355,6 +400,46 @@ def _block(raw, path: str, sources: dict[str, dict], errors: list[str]) -> dict 
     return out
 
 
+def validate_synthesis(raw, sources: list[dict]) -> tuple[list[dict], list[str]]:
+    """La definición de la síntesis: ``([{name, instructions, columns}], errores)``.
+
+    El nombre de cada tabla hace de paso en los bloques, así que no puede
+    repetir el de un paso del workflow.
+    """
+    if raw in (None, ""):
+        return [], []
+    if not isinstance(raw, list) or len(raw) > MAX_SYNTHESIS:
+        return [], [f"synthesis: tiene que ser una lista de hasta {MAX_SYNTHESIS} tablas."]
+    errors: list[str] = []
+    out, taken = [], {source["step"].casefold() for source in sources}
+    for i, item in enumerate(raw):
+        path = f"synthesis[{i}]"
+        if not isinstance(item, dict) or set(item) - {"name", "instructions", "columns"}:
+            errors.append(f"{path}: tiene que ser {{name, instructions, columns}}.")
+            continue
+        name = _short(item.get("name"), f"{path}.name", MAX_SYNTHESIS_NAME, errors)
+        if not name:
+            errors.append(f"{path}.name: falta el nombre.")
+        elif name.casefold() in taken:
+            errors.append(f"{path}.name: ya hay un paso o una síntesis «{name}».")
+        taken.add(name.casefold())
+        columns = item.get("columns")
+        if isinstance(columns, list) and len(columns) > MAX_SYNTHESIS_COLUMNS:
+            errors.append(f"{path}.columns: hasta {MAX_SYNTHESIS_COLUMNS} columnas.")
+            continue
+        try:
+            columns = normalize_table_schema({"columns": columns})["columns"]
+        except TableSchemaError as exc:
+            errors.append(f"{path}.columns: {exc}")
+            continue
+        out.append({
+            "name": name,
+            "instructions": _short(item.get("instructions"), f"{path}.instructions", MAX_TEXT, errors),
+            "columns": columns,
+        })
+    return out, errors
+
+
 def validate_card(raw, sources: list[dict], path: str = "") -> tuple[dict | None, list[str]]:
     """Una sola ficha: ``(normalizada, [])`` o ``(None, errores)``.
 
@@ -396,7 +481,7 @@ def validate_result_card(raw, sources: list[dict]) -> tuple[dict | None, list[st
     if not isinstance(raw, dict):
         return None, ["ficha: tiene que ser un objeto o null."]
     errors: list[str] = []
-    unknown = sorted(set(raw) - {"version", "cards"})
+    unknown = sorted(set(raw) - {"version", "cards", "synthesis"})
     if unknown:
         errors.append(f"ficha: claves desconocidas: {', '.join(unknown)}.")
     if raw.get("version", CARD_VERSION) != CARD_VERSION:
@@ -408,6 +493,9 @@ def validate_result_card(raw, sources: list[dict]) -> tuple[dict | None, list[st
     if len(cards) > MAX_CARDS:
         errors.append(f"cards: hasta {MAX_CARDS} fichas por asistente.")
         cards = cards[:MAX_CARDS]
+    synthesis, synthesis_errors = validate_synthesis(raw.get("synthesis"), sources)
+    errors.extend(synthesis_errors)
+    sources = [*sources, *synthesis_sources(synthesis)]
     out, names = [], set()
     for i, item in enumerate(cards):
         card, card_errors = validate_card(item, sources, f"cards[{i}]")
@@ -418,7 +506,7 @@ def validate_result_card(raw, sources: list[dict]) -> tuple[dict | None, list[st
             errors.append(f"cards[{i}].name: ya hay otra ficha «{card['name']}».")
         names.add(card["name"].casefold())
         out.append(card)
-    return (None, errors) if errors else ({"version": CARD_VERSION, "cards": out}, [])
+    return (None, errors) if errors else ({"version": CARD_VERSION, "cards": out, "synthesis": synthesis}, [])
 
 
 # ---------------------------------------------------------------------------
