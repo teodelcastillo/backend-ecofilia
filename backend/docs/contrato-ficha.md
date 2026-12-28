@@ -5,16 +5,23 @@ informe. Es una plantilla de bloques guardada en el asistente
 (`Skill.result_card`), así que cualquier asistente puede tener la suya, de
 cualquier institución o sin ninguna.
 
-No genera contenido ni vuelve a llamar al modelo: cada bloque apunta a un paso y
-muestra lo que la corrida ya trae. De ahí salen tres consecuencias:
+Cada bloque apunta a un paso y muestra lo que la corrida ya trae. Cuando un paso
+sólo escribe texto no hay estados ni categorías que dibujar: la ficha puede traer
+su propia **síntesis**, tablas que se completan leyendo lo que los pasos
+escribieron. De ahí salen tres consecuencias:
 
-- **Rediseñarla cambia también cómo se ven las corridas anteriores.**
+- **Rediseñarla cambia también cómo se ven las corridas anteriores.** Si usa una
+  síntesis, a esas hay que prepararlas una vez (ver «Síntesis»).
 - No es parte de la definición: no crea versión ni cambia la huella
   (`apps/skill/definition.py`).
-- La institución pone el estilo (logo y color de su configuración). La plantilla
-  no guarda colores, sólo tonos.
+- La institución pone el estilo. De su configuración salen el logo y el color y, si
+  tiene plantilla de informe (`report_template`), también el membrete, la tipografía y
+  el color de los títulos: `branding.primary_color` manda sobre el de la plantilla. Los
+  renglones del membrete van sólo en la ficha del asistente de informe; en las demás
+  dicen la institución y el asistente. La ficha no guarda colores, sólo tonos.
 
 Código: `apps/skill/result_card.py` (catálogo y validación),
+`apps/skill/card_synthesis.py` (la síntesis de una corrida),
 `apps/skill/result_card_prompt.py` (diseño por pedido). El dibujo es del front
 (`lib/ficha-vista.ts`, `components/ficha/`), en pantalla y en PDF.
 
@@ -49,15 +56,23 @@ análisis. Se guardan juntas.
         }
       ]
     }
-  ]
+  ],
+  "synthesis": []
 }
 ```
 
 `name` distingue una ficha de las otras y no se repite. Todo bloque lleva `type`,
-`title` y `width` (`completo`, `medio`, `tercio`).
+`title`, `width` (`completo`, `medio`, `tercio`) e `icon` (uno de `ICONS`, o
+vacío).
 
 | `type` | Qué muestra | Claves propias |
 |---|---|---|
+| `recorrido` | Los ítems como puntos de un camino, con su estado; al tocar uno, su detalle | `step`, `filter`, `sort`, `max_rows`, `label_column`, `value_column`, `detail_column`, `missing_column`, `group_column`, `tones` |
+| `tarjetas` | Una tarjeta por ítem, con contadores que filtran | las mismas; `value_column` es opcional |
+| `matriz` | Un cuadro de colores que cruza dos columnas | `step`, `filter`, `label_column` (filas), `group_column` (columnas), `value_column`, `detail_column`, `tones` |
+| `linea` | Hitos en una línea de tiempo | `step`, `filter`, `max_rows`, `label_column`, `date_column`, `value_column`, `detail_column`, `tones` |
+| `bandera` | La bandera y el nombre del país, o de los países | `step`, `filter`, `value_column` |
+| `avance` | Qué parte del total está en cada estado | `step`, `filter`, `value_column`, `tones` |
 | `veredicto` | La conclusión, destacada | `step`, `filter`, `sort`, `value_column`, `detail_column`, `tones` |
 | `dato` | Uno o más valores de **una** fila | `step`, `filter`, `sort`, `columns` |
 | `indicador` | Un número calculado | `step`, `filter`, `measure`, `column`, `unit` |
@@ -82,6 +97,14 @@ análisis. Se guardan juntas.
 - `heading` es un apartado del texto; vacío es todo. Si una corrida no lo trae,
   el bloque lo dice.
 - `max_rows` en `0` son todas.
+- `date_column` tiene que ser de tipo `date`. Una fila sin fecha completa va aparte,
+  con lo que diga: no se supone el día.
+- `bandera` sin `step` ni `value_column` muestra el país de la operación, que viene en
+  `context_country` del detalle de la corrida (vacío si no tiene). Con una columna, los
+  países que nombre. El front reconoce los nombres en español, inglés y portugués; uno
+  que no reconoce va escrito, sin bandera.
+- `missing_column` es lo que falta para confirmar un ítem. «Nada» o «No aplica» no
+  cuentan como faltante.
 
 ### Filtro y orden
 
@@ -99,14 +122,33 @@ Una celda que no se puede comparar queda afuera: no se supone de qué lado cae.
 `sort` es `null` o `{column, order}` (`asc`, `desc`). Una columna de valores
 cerrados se ordena como están declarados, y las celdas vacías van al final.
 
+### Síntesis
+
+`synthesis` son hasta cuatro tablas, `[{name, instructions, columns}]`, con
+`columns` como las de `table_schema`. Los bloques las usan como a un paso:
+`"step": "<name>"`, así que `name` no puede repetir el título de uno.
+
+- Las completa **una** llamada al modelo al terminar la corrida, que lee sólo lo que
+  los pasos escribieron. No es un paso del workflow, no va en el informe y no crea
+  versión. Si falla, la corrida termina igual.
+- No inventa: lo que el análisis no dice queda vacío. Cada fila lleva el paso del que
+  sale y una frase textual, que se guarda sólo si está escrita tal cual en ese paso.
+- Queda en la corrida, en `output_structured.synthesis`:
+  `{definition, tables: [{name, table, origins}]}`, con `origins` alineado a las filas
+  (`{step, quote}` o `null`).
+- `synthesis_state`, en el detalle de una corrida, dice cómo está: `""` (la ficha no
+  usa ninguna), `ready`, `missing` (nunca se hizo) o `stale` (se hizo con otra
+  definición).
+
 ### Fichas de la versión 1
 
 La primera versión guardaba una sola ficha, con filtros de una condición. Se
 convierte al leerla (`upgrade_card`), sin migración: las respuestas son siempre
 versión 2.
 
-El front lee las dos versiones y el anterior sólo la 1, así que **un cambio de
-versión se publica primero en el front**.
+**Un tipo de bloque nuevo, como un cambio de versión, se publica primero en el
+front**: el anterior no sabe dibujarlo y se rompe. Y el back anterior rechaza las
+claves que no conoce, así que el front manda `icon` y `synthesis` sólo si dicen algo.
 
 ## Endpoints
 
@@ -118,9 +160,22 @@ los apartados que piden las instrucciones (`headings`): de ahí elige el editor.
 
 ### `PUT /api/skills/{slug}/result-card/`
 
-`{"card": {"version": 2, "cards": […]}}`, o `{"card": null}` para quitarlas.
+`{"card": {"version": 2, "cards": […], "synthesis": […]}}`, o `{"card": null}` para quitarlas.
 **400** con los errores (`cards[0].blocks[2].column: …`) si un bloque apunta a un
 paso o a una columna que no existe. Auditoría: `skill.result_card.changed`.
+
+### `POST /api/skills/executions/{id}/synthesis/`
+
+Prepara la síntesis de una corrida terminada, y responde `{synthesis}`.
+
+- Con `{}` usa la definición guardada en el asistente y la guarda en la corrida: es lo
+  que hace el botón «Preparar la ficha». La puede pedir quien puede continuar la
+  corrida.
+- Con `{"synthesis": […]}` prueba un borrador **sin guardar nada**. Es para el editor:
+  hay que poder editar el asistente.
+
+**409** si la corrida no terminó o la ficha no usa ninguna; **422** y **502** como en
+las sugerencias.
 
 ### Sugerencias de la IA
 
@@ -128,12 +183,14 @@ Ninguna guarda: lo que devuelven es un borrador para revisar en el editor.
 
 | Endpoint | Recibe | Responde |
 |---|---|---|
-| `POST /api/skills/{slug}/result-card/suggest/` | `{prompt, card?}` | `{card, missing}` |
-| `POST /api/skills/{slug}/result-card/suggest-prompt/` | `{card?}` | `{ideas: [{name, prompt}]}` |
+| `POST /api/skills/{slug}/result-card/suggest/` | `{prompt, card?, synthesis?}` | `{card, synthesis, missing}` |
+| `POST /api/skills/{slug}/result-card/suggest-prompt/` | `{card?, synthesis?}` | `{ideas: [{name, prompt}]}` |
 | `POST /api/skills/suggest-columns/` | `{name, title, instructions, columns, need}` | `{columns}` |
 
 - `suggest` arma o cambia **una** ficha; `card` es la que se está editando.
-  `missing` es lo que se pidió y ningún paso trae. Pasa por la misma validación
+  Propone primero los bloques visuales y, si los pasos sólo escriben texto, la
+  síntesis que hace falta para dibujarlos; `synthesis` vuelve entera, con lo que ya
+  había. `missing` es lo que se pidió y el análisis no trae. Pasa por la misma validación
   que el `PUT`, con un reintento.
 - `suggest-prompt` escribe el pedido a partir del propio workflow.
 - `suggest-columns` propone columnas nuevas para un paso que devuelve una tabla,
@@ -141,7 +198,8 @@ Ninguna guarda: lo que devuelven es un borrador para revisar en el editor.
   sirve para un workflow sin guardar.
 
 Al modelo va sólo la definición: títulos, columnas, apartados y el comienzo de las
-instrucciones de cada paso. Nunca los datos de una corrida.
+instrucciones de cada paso. Nunca los datos de una corrida; la síntesis sí los lee,
+porque de eso se trata.
 
 | Código | Cuándo |
 |---|---|
@@ -157,4 +215,4 @@ modelo.
 
 - `Skill.has_result_card`: si tiene alguna ficha.
 - Detalle de una corrida: `result_card` (las fichas **actuales** del asistente) y
-  `skill_organization_slug`. No van en los listados.
+  `skill_organization_slug`, `synthesis_state` y `context_country`. No van en los listados.

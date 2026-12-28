@@ -973,6 +973,13 @@ class SkillExecution(models.Model):
             return f"Document: {self.document.name}"
         return "No context"
 
+    @property
+    def context_country(self) -> str:
+        """El país de la operación, como lo cargó el equipo; vacío si no hay."""
+        notes = self.project.context_notes if self.project_id else None
+        value = notes.get("pais") if isinstance(notes, dict) else None
+        return value.strip() if isinstance(value, str) else ""
+
 
 # ---------------------------------------------------------------------------
 # Execution version history

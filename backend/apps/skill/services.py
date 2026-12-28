@@ -2516,6 +2516,9 @@ class SkillRunner:
                 _run_quick(execution, documents)
             else:
                 _run_copilot(execution, documents)
+            from apps.skill.card_synthesis import digest_finished_run
+
+            digest_finished_run(execution)
             execution.status = ExecutionStatus.COMPLETED
             execution.current_step_position = None
         except StepAwaitingApproval:

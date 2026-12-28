@@ -71,7 +71,8 @@ from apps.skill.services import (
 )
 from apps.skill.dispatch import dispatch_execution
 from apps.skill.duplicate import duplicate_skill
-from apps.skill.result_card import count_blocks, sources_of, upgrade_card, validate_result_card
+from apps.skill.card_synthesis import NothingToDigest, build_synthesis, definition_of, save_synthesis
+from apps.skill.result_card import count_blocks, sources_of, upgrade_card, validate_result_card, validate_synthesis
 from apps.skill.result_card_prompt import (
     MAX_PROMPT,
     CardSuggestionError,
@@ -87,6 +88,28 @@ from apps.user import audit
 
 
 logger = logging.getLogger(__name__)
+
+
+def _from_the_model(build, label: str) -> Response:
+    """Lo que arma el modelo para una ficha, o su error dicho en castellano."""
+    try:
+        return Response(build())
+    except (CardSuggestionError, NothingToDigest) as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+    except Exception:  # noqa: BLE001 — red, límite o corte del proveedor
+        logger.exception("No se pudo armar %s", label)
+        return Response(
+            {"detail": "La IA no respondió. Probá de nuevo en un momento."},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
+
+
+def _drafted_synthesis(payload, sources: list[dict]) -> list[dict]:
+    """La síntesis que se está editando, validada. Sin guardar, puede estar a medio escribir."""
+    synthesis, errors = validate_synthesis(payload.get("synthesis"), sources)
+    if errors:
+        raise ValidationError({"synthesis": errors})
+    return synthesis
 
 
 def _scope_of(skill) -> dict:
@@ -313,19 +336,6 @@ class SkillViewSet(viewsets.ModelViewSet):
             "can_suggest": skill.can_edit(request.user) and user_can_run_assistants(request.user),
         })
 
-    def _suggestion(self, build, label: str) -> Response:
-        """La respuesta de una sugerencia del modelo, o su error dicho en castellano."""
-        try:
-            return Response(build())
-        except CardSuggestionError as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
-        except Exception:  # noqa: BLE001 — red, límite o corte del proveedor
-            logger.exception("No se pudo sugerir %s", label)
-            return Response(
-                {"detail": "El asistente de diseño no respondió. Probá de nuevo en un momento."},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
-
     def _skill_to_design(self) -> Skill:
         """El asistente, si quien pide puede diseñarle la ficha con la IA.
 
@@ -342,10 +352,11 @@ class SkillViewSet(viewsets.ModelViewSet):
         """
         Una propuesta de ficha a partir de un pedido. No guarda nada.
 
-        POST /api/skills/{slug}/result-card/suggest/   {"prompt": "...", "card": {...} | null}
-        → {card, missing}
+        POST /api/skills/{slug}/result-card/suggest/   {"prompt": "...", "card": {...} | null, "synthesis": [...]}
+        → {card, synthesis, missing}
 
-        ``card`` es una sola ficha: la que se está editando.
+        ``card`` es una sola ficha: la que se está editando. ``synthesis`` vuelve
+        entera: la que había, más lo que la propuesta le sume.
         """
         skill = self._skill_to_design()
         payload = request.data if hasattr(request.data, "get") else {}
@@ -355,14 +366,16 @@ class SkillViewSet(viewsets.ModelViewSet):
         if len(prompt) > MAX_PROMPT:
             raise ValidationError({"prompt": f"Hasta {MAX_PROMPT} caracteres."})
         current = payload.get("card")
+        sources = sources_of(skill)
+        drafted = _drafted_synthesis(payload, sources)
 
         def build():
-            card, missing = suggest_card(
-                skill, sources_of(skill), prompt.strip(), current if isinstance(current, dict) else None
+            card, synthesis, missing = suggest_card(
+                skill, sources, prompt.strip(), current if isinstance(current, dict) else None, drafted
             )
-            return {"card": card, "missing": missing}
+            return {"card": card, "synthesis": synthesis, "missing": missing}
 
-        return self._suggestion(build, f"la ficha de {skill.slug}")
+        return _from_the_model(build, f"la ficha de {skill.slug}")
 
     @action(
         detail=True, methods=["post"], url_path="result-card/suggest-prompt", url_name="result-card-suggest-prompt"
@@ -379,9 +392,11 @@ class SkillViewSet(viewsets.ModelViewSet):
         skill = self._skill_to_design()
         payload = request.data if hasattr(request.data, "get") else {}
         current = payload.get("card")
-        return self._suggestion(
+        sources = sources_of(skill)
+        drafted = _drafted_synthesis(payload, sources)
+        return _from_the_model(
             lambda: {
-                "ideas": suggest_prompts(skill, sources_of(skill), current if isinstance(current, dict) else None)
+                "ideas": suggest_prompts(skill, sources, current if isinstance(current, dict) else None, drafted)
             },
             f"un pedido de ficha para {skill.slug}",
         )
@@ -411,7 +426,7 @@ class SkillViewSet(viewsets.ModelViewSet):
             raise ValidationError({"columns": "Tiene que ser una lista."})
         if not (texts["title"] or texts["instructions"] or texts["need"]):
             raise ValidationError({"instructions": "Contá qué hace el paso o qué querés poder mostrar."})
-        return self._suggestion(
+        return _from_the_model(
             lambda: {"columns": suggest_columns(columns=columns, **texts)}, "las columnas de un paso"
         )
 
@@ -867,6 +882,39 @@ class SkillExecutionViewSet(
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
         return _accepted_or_unavailable(execution)
+
+    @action(detail=True, methods=["post"], url_path="synthesis")
+    def synthesis(self, request, pk=None):
+        """
+        Digerir una corrida terminada en las tablas que pide su ficha.
+
+        POST /api/skills/executions/{id}/synthesis/
+        Body: {}                      → la arma con la ficha guardada y la guarda en la corrida
+        Body: {"synthesis": [...]}    → la arma con ese borrador, para verlo en el editor; no guarda
+        → {synthesis}
+
+        Lee sólo lo que la corrida ya escribió: no repite el análisis ni cambia
+        el informe.
+        """
+        execution = self.get_object()
+        skill = execution.skill
+        _ensure_can_run(request.user, skill)
+        if execution.status != ExecutionStatus.COMPLETED:
+            return Response({"detail": "El análisis todavía no terminó."}, status=status.HTTP_409_CONFLICT)
+        payload = request.data if hasattr(request.data, "get") else {}
+        label = f"la síntesis de la corrida {execution.pk}"
+        if "synthesis" in payload:
+            if not skill.can_edit(request.user):
+                raise PermissionDenied("No podés editar la ficha de este asistente.")
+            drafted = _drafted_synthesis(payload, sources_of(skill))
+            if not drafted:
+                raise ValidationError({"synthesis": ["Falta definir al menos una tabla."]})
+            return _from_the_model(lambda: {"synthesis": build_synthesis(execution, drafted)[0]}, label)
+        if not user_can_mutate_execution(request.user, execution):
+            raise PermissionDenied("No tienes permisos para modificar esta ejecución.")
+        if not definition_of(skill):
+            return Response({"detail": "La ficha de este asistente no usa una síntesis."}, status=status.HTTP_409_CONFLICT)
+        return _from_the_model(lambda: {"synthesis": save_synthesis(execution)}, label)
 
     # ------------------------------------------------------------------
     # Repetir y comparar

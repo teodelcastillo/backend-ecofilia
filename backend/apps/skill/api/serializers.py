@@ -29,6 +29,7 @@ from apps.skill.models import (
     StepReasoningEffort,
     SkillType,
 )
+from apps.skill.card_synthesis import synthesis_state
 from apps.skill.result_card import follow_renamed_steps, upgrade_card
 from apps.skill.table_schema import (
     TableSchemaError,
@@ -847,6 +848,8 @@ class SkillExecutionSerializer(serializers.ModelSerializer):
     # La ficha vigente del asistente, no la que tenía al correr: es una forma de
     # mostrar, y rediseñarla mejora también las corridas anteriores.
     result_card = serializers.SerializerMethodField()
+    # Si esta corrida ya tiene digeridas las tablas que pide su ficha.
+    synthesis_state = serializers.SerializerMethodField()
     # Con qué marca se dibuja la ficha fuera de un portal.
     skill_organization_slug = serializers.SlugField(
         source="skill.organization.slug", read_only=True, default=None, allow_null=True
@@ -857,6 +860,8 @@ class SkillExecutionSerializer(serializers.ModelSerializer):
     # sin pedido (respuestas internas); el frente cae a su propia regla.
     can_continue = serializers.SerializerMethodField()
     context_label = serializers.CharField(read_only=True)
+    # Para el bloque «bandera» de la ficha.
+    context_country = serializers.CharField(read_only=True)
     # Resolve context slugs for the frontend
     repository_slug = serializers.SlugField(source="repository.slug", read_only=True, allow_null=True)
     project_slug = serializers.SlugField(source="project.slug", read_only=True, allow_null=True)
@@ -884,10 +889,10 @@ class SkillExecutionSerializer(serializers.ModelSerializer):
         model = SkillExecution
         fields = (
             "id", "skill", "skill_name", "skill_slug", "skill_type", "skill_members_can_run",
-            "can_continue", "status", "context_label",
+            "can_continue", "status", "context_label", "context_country",
             "repository_slug", "project_slug", "document_slug",
             "extra_instructions", "step_instructions", "input_values", "output_mode",
-            "output", "output_structured", "result_card", "skill_organization_slug",
+            "output", "output_structured", "result_card", "synthesis_state", "skill_organization_slug",
             "edited_output", "edited_at", "edited_by_email", "versions_count",
             "published_sections_count", "unpublished_sections_count",
             "steps_completed", "steps_total", "current_step_position",
@@ -923,6 +928,9 @@ class SkillExecutionSerializer(serializers.ModelSerializer):
 
     def get_result_card(self, obj):
         return upgrade_card(obj.skill.result_card)
+
+    def get_synthesis_state(self, obj) -> str:
+        return synthesis_state(obj)
 
     def get_can_continue(self, obj):
         from apps.skill.access import user_can_mutate_execution, user_can_run_skill
@@ -976,7 +984,7 @@ class SkillExecutionSummarySerializer(SkillExecutionSerializer):
         fields = tuple(
             f for f in SkillExecutionSerializer.Meta.fields
             # La ficha es del asistente: en un listado iría repetida.
-            if f not in (*HEAVY_EXECUTION_FIELDS, "result_card", "skill_organization_slug")
+            if f not in (*HEAVY_EXECUTION_FIELDS, "result_card", "synthesis_state", "skill_organization_slug", "context_country")
         ) + ("sections_count", "citations_count", "citations_verified_count", "rerun_of")
         read_only_fields = fields
 
