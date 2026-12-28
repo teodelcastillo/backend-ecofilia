@@ -386,7 +386,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
         from apps.skill.api.serializers import SkillExecutionSerializer
         qs = (
             SkillExecution.objects.filter(project=project)
-            .select_related("skill", "owner", "document")
+            .select_related("skill__organization", "owner", "document")
         )
         executions = qs.order_by("-created_at")
         serializer = SkillExecutionSerializer(executions, many=True)

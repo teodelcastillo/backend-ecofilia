@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from django.db import connection, transaction
 from django.db.models import IntegerField, JSONField, Prefetch, Q
@@ -14,6 +15,7 @@ from rest_framework.response import Response
 
 from apps.skill.access import (
     RUN_FORBIDDEN_MESSAGE,
+    user_can_run_assistants,
     user_can_run_skill,
     executions_queryset_for_user,
     user_can_edit_execution_report,
@@ -69,11 +71,16 @@ from apps.skill.services import (
 )
 from apps.skill.dispatch import dispatch_execution
 from apps.skill.duplicate import duplicate_skill
+from apps.skill.result_card import sources_of, validate_result_card
+from apps.skill.result_card_prompt import MAX_PROMPT, CardSuggestionError, suggest_card
 from apps.skill.launch import create_execution, resolve_effective_output
 from apps.skill.tasks import run_skill_task
 from apps.skill.visibility import user_can_see_skill, visible_skills
 from apps.user import audit
 
+
+
+logger = logging.getLogger(__name__)
 
 
 def _scope_of(skill) -> dict:
@@ -255,6 +262,85 @@ class SkillViewSet(viewsets.ModelViewSet):
                 )
         copy = self.get_queryset().get(pk=copy.pk)
         return Response(SkillSerializer(copy, context=self.get_serializer_context()).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["get", "put"], url_path="result-card")
+    def result_card(self, request, slug=None):
+        """
+        La ficha del asistente: su resultado visual, aparte del informe.
+
+        GET /api/skills/{slug}/result-card/   {card, sources, can_edit}
+        PUT /api/skills/{slug}/result-card/   {"card": {...} | null}
+
+        Tiene endpoint propio y no va en el PATCH del asistente: ese guardado
+        revalida la definición y recrea los pasos, y cambiar cómo se muestra un
+        resultado no puede cambiar cómo se produce.
+        """
+        skill = self.get_object()
+        sources = sources_of(skill)
+        if request.method == "PUT":
+            if not skill.can_edit(request.user):
+                raise PermissionDenied("No podés editar la ficha de este asistente.")
+            if not hasattr(request.data, "get") or "card" not in request.data:
+                raise ValidationError({"card": ["Falta la ficha (o null para quitarla)."]})
+            card, errors = validate_result_card(request.data["card"], sources)
+            if errors:
+                raise ValidationError({"card": errors})
+            with transaction.atomic():
+                before = skill.result_card
+                skill.result_card = card
+                skill.save(update_fields=["result_card", "updated_at"])
+                if skill.scope != SkillScope.USER and before != card:
+                    audit.record(
+                        "skill.result_card.changed",
+                        request=request,
+                        organization=skill.organization,
+                        target=skill,
+                        data={
+                            "blocks_before": len((before or {}).get("blocks") or []),
+                            "blocks_after": len((card or {}).get("blocks") or []),
+                        },
+                    )
+        return Response({
+            "card": skill.result_card,
+            "sources": sources,
+            "can_edit": skill.can_edit(request.user),
+            "can_suggest": skill.can_edit(request.user) and user_can_run_assistants(request.user),
+        })
+
+    @action(detail=True, methods=["post"], url_path="result-card/suggest", url_name="result-card-suggest")
+    def suggest_result_card(self, request, slug=None):
+        """
+        Una propuesta de ficha a partir de un pedido. No guarda nada.
+
+        POST /api/skills/{slug}/result-card/suggest/   {"prompt": "...", "card": {...} | null}
+        → {card, missing}
+
+        Llama al modelo, así que además de editar el asistente hay que poder
+        ejecutar asistentes.
+        """
+        skill = self.get_object()
+        if not skill.can_edit(request.user) or not user_can_run_assistants(request.user):
+            raise PermissionDenied("Sólo un administrador de Ecofilia diseña la ficha con un pedido.")
+        payload = request.data if hasattr(request.data, "get") else {}
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValidationError({"prompt": "Escribí qué querés ver en la ficha."})
+        if len(prompt) > MAX_PROMPT:
+            raise ValidationError({"prompt": f"Hasta {MAX_PROMPT} caracteres."})
+        current = payload.get("card")
+        try:
+            card, missing = suggest_card(
+                skill, sources_of(skill), prompt.strip(), current if isinstance(current, dict) else None
+            )
+        except CardSuggestionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        except Exception:  # noqa: BLE001 — red, límite o corte del proveedor
+            logger.exception("No se pudo sugerir la ficha de %s", skill.slug)
+            return Response(
+                {"detail": "El asistente de diseño no respondió. Probá de nuevo en un momento."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response({"card": card, "missing": missing})
 
     @action(detail=False, methods=["get"], url_path="organizations")
     def organizations(self, request):

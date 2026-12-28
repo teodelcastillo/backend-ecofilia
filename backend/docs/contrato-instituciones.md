@@ -1219,6 +1219,7 @@ POST /api/skills/{slug}/duplicate/
 ```
 
 Copia la definición, los pasos y los parámetros (`apps/skill/duplicate.py`).
+También la ficha, si tiene (`contrato-ficha.md`).
 No copia corridas, versiones de definición ni habilitaciones: la copia no
 queda habilitada en ninguna institución, operación ni repositorio, y nunca es
 plantilla ni viene habilitada por defecto. El slug sale del nombre.

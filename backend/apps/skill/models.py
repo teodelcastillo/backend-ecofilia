@@ -298,6 +298,15 @@ class Skill(models.Model):
         ),
     )
 
+    # La ficha: el resultado visual del asistente, aparte del informe. Null: no
+    # tiene. Es una plantilla sobre lo que la corrida ya produce, no contenido.
+    result_card = models.JSONField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Plantilla de la ficha de resultado (ver apps.skill.result_card). Null: sin ficha.",
+    )
+
     # True = Ecofilia-provided, non-editable by regular users
     is_template = models.BooleanField(default=False)
     is_default_enabled = models.BooleanField(
