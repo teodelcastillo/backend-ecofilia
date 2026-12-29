@@ -44,6 +44,8 @@ MAX_SYNTHESIS_COLUMNS = 12
 MAX_SYNTHESIS_NAME = 60
 
 WIDTHS = ("completo", "medio", "tercio")
+# Cómo se alinean los párrafos de toda la ficha; los títulos y las tablas no cambian.
+ALIGNS = ("izquierda", "justificado")
 MEASURES = ("filas", "suma", "promedio")
 CHARTS = ("barras", "dona")
 EXTENTS = ("completo", "resumen")
@@ -97,7 +99,7 @@ REQUIRED_COLUMNS = {
     "lista": ("label_column", "text_column"),
 }
 COMMON_FIELDS = ("type", "title", "width", "icon")
-CARD_FIELDS = ("name", "title", "subtitle", "blocks")
+CARD_FIELDS = ("name", "title", "subtitle", "align", "blocks")
 
 # Con qué se completa una clave que se agregó al catálogo después de guardar.
 _ADDED_LATER = {"sort": None, "max_rows": 0, "heading": ""}
@@ -465,6 +467,7 @@ def validate_card(raw, sources: list[dict], path: str = "") -> tuple[dict | None
         "name": _short(raw.get("name"), f"{at}name", MAX_NAME, errors) or DEFAULT_NAME,
         "title": _short(raw.get("title"), f"{at}title", MAX_TITLE, errors),
         "subtitle": _short(raw.get("subtitle"), f"{at}subtitle", MAX_TITLE, errors),
+        "align": _choice(raw.get("align"), ALIGNS, f"{at}align", errors),
         "blocks": [_block(b, f"{at}blocks[{i}]", by_step, errors) for i, b in enumerate(blocks)],
     }
     return (None, errors) if errors else (card, [])

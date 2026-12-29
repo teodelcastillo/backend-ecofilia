@@ -222,6 +222,13 @@ class ResultCardTestCase(APITestCase):
         )
         self.assertEqual((blocks[0]["icon"], blocks[0]["group_column"], blocks[0]["max_rows"]), ("bosque", "", 0))
 
+    def test_the_paragraphs_can_be_justified(self):
+        for sent, saved in (({}, "izquierda"), ({"align": "justificado"}, "justificado")):
+            card, errors = validate_card({**_one(SEMAFORO), **sent}, sources_of(self.skill))
+            self.assertEqual((errors, card["align"]), ([], saved))
+        _, errors = validate_card({**_one(SEMAFORO), "align": "centro"}, sources_of(self.skill))
+        self.assertIn("align: tiene que ser izquierda, justificado", " ".join(errors))
+
     def test_a_flag_comes_from_the_operation_or_from_a_column(self):
         flag = {"type": "bandera", "title": "País", "width": "tercio", "icon": ""}
         own, listed = self._ok(flag, {**flag, "step": "Criterios", "value_column": "criterio"})

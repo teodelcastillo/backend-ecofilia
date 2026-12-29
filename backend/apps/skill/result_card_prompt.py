@@ -34,6 +34,7 @@ from apps.document.utils.llm import (
     resolve_model,
 )
 from apps.skill.result_card import (
+    ALIGNS,
     BLOCK_FIELDS,
     CHARTS,
     COMMON_FIELDS,
@@ -107,6 +108,7 @@ RESPONSE_SCHEMA = _object({
     "name": _string("Nombre corto para distinguirla de otras fichas del mismo asistente"),
     "title": _string(),
     "subtitle": _string(),
+    "align": _enum(ALIGNS),
     "blocks": _list(_object({
         "type": _enum(BLOCK_FIELDS),
         "title": _string(),
@@ -270,6 +272,7 @@ explicar cómo leer la ficha. Nunca pongas ahí un resultado, una cifra ni una \
 conclusión.
 
 Reglas:
+- align alinea los párrafos de toda la ficha: justificado sólo si lo piden o si la ficha actual ya lo está; si no, izquierda.
 - Para suma y promedio, la columna tiene que ser de tipo number.
 - tones asigna un tono a cada valor de value_column: ok (favorable), atencion, \
 brecha (hay algo por mejorar), critico (desfavorable), pendiente (falta \
@@ -425,6 +428,7 @@ def _for_model(card: dict, keys: dict[str, str]) -> dict:
         "name": card.get("name", ""),
         "title": card.get("title", ""),
         "subtitle": card.get("subtitle", ""),
+        "align": card.get("align", ALIGNS[0]),
         "blocks": blocks,
     }
 
@@ -453,6 +457,7 @@ def _from_model(answer: dict, keys: dict[str, str]) -> dict:
         "name": (answer.get("name") or "").strip()[:MAX_NAME],
         "title": answer.get("title") or "",
         "subtitle": answer.get("subtitle") or "",
+        "align": answer.get("align") or ALIGNS[0],
         "blocks": blocks,
     }
 
