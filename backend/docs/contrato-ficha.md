@@ -61,6 +61,9 @@ análisis. Se guardan juntas.
 }
 ```
 
+`align` alinea los párrafos de toda la ficha, en pantalla y en el PDF: `izquierda` (lo
+que rige sin la clave) o `justificado`. Los títulos y las tablas no cambian.
+
 `name` distingue una ficha de las otras y no se repite. Todo bloque lleva `type`,
 `title`, `width` (`completo`, `medio`, `tercio`) e `icon` (uno de `ICONS`, o
 vacío).
